@@ -10,7 +10,9 @@
 // Method → Antumbra command map (v2.0.0 CLI, verified against the
 // host build's --help):
 //   connect probe / storage info -> storage-info
-//   device partitions (GPT)      -> pgpt (parsed: Name/Addr/Size)
+//   device partitions (GPT)      -> raw GPT read (read-offset 0x0 +
+//                                   BromGpt parse); pgpt fallback
+//                                   (parsed: Name/Addr/Size)
 //   read partition by name       -> read-flash <name> <out>
 //   read raw offset              -> read-offset <addr> <len> <out>
 //   read sectors                 -> read-offset (addr/count × sector size)
@@ -51,8 +53,82 @@ class PenumbraSession(
     private val daFile: File,
     private val authFile: File,
 ) {
+    companion object {
+        /** Raw primary-GPT read length (matches the PGPT size the DA reports). */
+        const val GPT_RAW_READ_LEN: Long = 0x8000L
+
+        /**
+         * 2.0.21: parse a raw GPT image held in memory (e.g. a pgpt
+         * file from a stock ROM). Sector size: [blockSizeHint] first
+         * when it is 512/4096, then 4096, then 512. Both CRCs must
+         * verify and at least one partition must come out — anything
+         * else is a parse failure (reason logged), never a guess.
+         */
+        fun parseGptBytes(bytes: ByteArray, blockSizeHint: Int?, onLog: (String) -> Unit): List<GptPartition>? {
+            val hint = blockSizeHint?.takeIf { it == 512 || it == 4096 }
+            val candidates = listOfNotNull(hint, 4096, 512).distinct()
+            for (sectorSize in candidates) {
+                val result = BromGpt.parseWithSectorSize(bytes, sectorSize) ?: continue
+                // Motorola stock-ROM pgpt files ship with the CRC
+                // fields ZEROED (verified on Kyle's Vegas pgpt:
+                // header CRC 0, entries CRC 0). A zero stored CRC
+                // means "not stored", not "corrupt" — accept the
+                // table and say so in the log. A non-zero CRC that
+                // does not match is real corruption and still fails.
+                // (The phone raw-read path keeps the strict rule.)
+                val headerCrcZero = result.header.headerCrc32 == 0L
+                val entriesCrcZero = result.header.partEntriesCrc32 == 0L
+                if (!result.crcHeaderOk && !headerCrcZero) {
+                    onLog("GPT parse: header CRC does not match (sector size $sectorSize) — the table in this file may be corrupt")
+                    return null
+                }
+                if (!result.crcEntriesOk && !entriesCrcZero) {
+                    onLog("GPT parse: entries CRC does not match (sector size $sectorSize) — the table in this file may be corrupt")
+                    return null
+                }
+                if (result.partitions.isEmpty()) {
+                    onLog("GPT parse: header parses (sector size $sectorSize) but no partitions came out of the entries")
+                    return null
+                }
+                val crcNote = when {
+                    headerCrcZero && entriesCrcZero -> "CRCs not stored in this file (zeroed, stock ROM style)"
+                    headerCrcZero -> "header CRC not stored (zeroed), entries CRC OK"
+                    entriesCrcZero -> "header CRC OK, entries CRC not stored (zeroed)"
+                    else -> "both CRCs OK"
+                }
+                onLog("GPT parse: OK — ${result.partitions.size} partitions (sector size $sectorSize, $crcNote, disk GUID ${result.header.diskGuid})")
+                return result.partitions
+            }
+            onLog("GPT parse: no \"EFI PART\" header at LBA 1 for sector sizes ${candidates.joinToString("/")} — not a raw GPT image, or the file is truncated (need the full PGPT, 0x8000 bytes)")
+            return null
+        }
+    }
+
     private var storage: Penumbra.StorageInfo? = null
     private var parts: List<GptPartition> = listOf()
+
+    /**
+     * True when the current partition list came from the raw GPT
+     * read (2.0.20): startByte/sizeBytes are then user-section byte
+     * offsets, and reads/writes of checked partitions go through
+     * read-offset / write-offset. False when the list came from the
+     * DA's `pgpt` fallback, where name-based ops stay in charge.
+     */
+    var partsFromRawGpt: Boolean = false
+        private set
+
+    /**
+     * 2.0.21: name of the file the partition list was loaded from
+     * ("Load GPT from file"), or null when the list came from the
+     * phone (raw GPT read) or the DA's pgpt fallback. When set,
+     * [partsFromRawGpt] is also true: a file-loaded GPT carries the
+     * same user-section byte offsets, so reads/writes resolve by
+     * offset exactly like the raw-GPT path. This is the workaround
+     * for DAs that refuse all reads (the Nevada DA answers
+     * read-offset/read-flash with "Unsupported command").
+     */
+    var partsFromFile: String? = null
+        private set
 
     /**
      * The flash section for raw offset I/O (write-offset / read-offset).
@@ -73,7 +149,23 @@ class PenumbraSession(
         cmdArgs: List<String>,
         onLog: (String) -> Unit,
         timeoutMs: Long = 300_000L,
-    ): Penumbra.Result = Penumbra.run(ctx, cmdArgs, daFile, authFile, onLog, timeoutMs)
+        inactivityTimeoutMs: Long = 120_000L,
+    ): Penumbra.Result = Penumbra.run(ctx, cmdArgs, daFile, authFile, onLog, timeoutMs, inactivityTimeoutMs)
+
+    /**
+     * 2.0.21: watchdog budget for a data transfer of [bytes] bytes.
+     * Antumbra's own per-ack write timeout is 300 s now, so the app
+     * watchdog must not kill a slow-but-alive transfer first: total
+     * = 300 s + 60 s per MiB (capped at 1 h), inactivity 330 s (just
+     * over Antumbra's per-ack limit, so a hung DA still gets stopped
+     * by Antumbra itself, with its error in the log).
+     */
+    private fun transferTimeoutMs(bytes: Long): Long {
+        val mib = (bytes + 1_048_575L) / 1_048_576L
+        return minOf(300_000L + mib * 60_000L, 3_600_000L)
+    }
+
+    private val transferInactivityMs: Long = 330_000L
 
     /** Log the DA hw_subcode when the binary reports it (expected 0x8A00). Never blocks. */
     private fun logHwSubcode(output: String, onLog: (String) -> Unit) {
@@ -92,8 +184,10 @@ class PenumbraSession(
     }
 
     private fun failFrom(output: String, what: String): BromResult.Fail {
-        val tail = output.lines().filter { it.isNotBlank() }.takeLast(6).joinToString("\n")
-        return BromResult.Fail("$what\nAntumbra output (last lines):\n$tail")
+        // 2.0.21: no truncation. Antumbra's full stdout+stderr already
+        // streamed into the log line by line (Penumbra.run), so the
+        // failure text stays short and points at the log.
+        return BromResult.Fail("$what (full Antumbra output is in the log above)")
     }
 
     /** Fresh root re-check before every write (1.1.19 lesson — never a cached verdict). */
@@ -123,8 +217,26 @@ class PenumbraSession(
         )
     }
 
-    /** Read the partition table FROM the device (pgpt). */
+    /**
+     * Read the partition table FROM the device.
+     *
+     * 2.0.20: the DA's `pgpt` only reports what the DA exposes (on
+     * Kyle's MT6835: preloader, preloader_backup, PGPT, SGPT — 4
+     * entries), while the phone's real GPT has ~86 partitions. So
+     * this reads the primary GPT raw (read-offset 0x0, 0x8000 bytes,
+     * user section) and parses it with BromGpt (header + entries,
+     * both CRCs checked). If the raw read or the parse fails, it
+     * falls back to `pgpt` and logs why. Raw GPT wins when it parses.
+     */
     fun readDevicePartitions(onLog: (String) -> Unit): BromResult {
+        val raw = readRawGptPartitions(onLog)
+        if (raw != null) {
+            parts = raw
+            partsFromRawGpt = true
+            partsFromFile = null
+            return BromResult.Ok("${raw.size} partitions in the device table (raw GPT read)")
+        }
+        onLog("Penumbra: raw GPT read did not give a table — falling back to pgpt (the DA's own list, which may only show a few partitions)")
         onLog("Penumbra pgpt: reading the partition table from the device…")
         val r = run(listOf("pgpt"), onLog, 120_000L)
         if (!r.ok) return failFrom(r.output, "pgpt FAILED (exit ${r.exitCode})")
@@ -133,13 +245,124 @@ class PenumbraSession(
             return BromResult.Fail("pgpt ran but no partitions parsed from its output — the table may be empty or the output format changed. Full output is in the log above.")
         }
         parts = parsed
-        return BromResult.Ok("${parsed.size} partitions in the device table")
+        partsFromRawGpt = false
+        partsFromFile = null
+        return BromResult.Ok("${parsed.size} partitions in the device table (DA pgpt list)")
+    }
+
+    /**
+     * 2.0.21: adopt a partition list parsed from a GPT file (stock
+     * ROM pgpt) as this session's device table. Offsets are
+     * user-section byte offsets, same as the raw GPT read, so
+     * checked-partition reads/writes resolve by offset.
+     */
+    fun adoptGptPartitions(newParts: List<GptPartition>, fileName: String) {
+        parts = newParts
+        partsFromRawGpt = true
+        partsFromFile = fileName
+    }
+
+    /**
+     * 2.0.21: load the partition table from raw GPT bytes (a pgpt
+     * file picked from storage). The workaround for DAs that refuse
+     * all reads: the list comes from the file, writes still go
+     * through the DA by offset. Parse failures are logged with the
+     * reason; the old list (if any) is kept.
+     */
+    fun loadGptFromBytes(bytes: ByteArray, fileName: String, onLog: (String) -> Unit): BromResult {
+        onLog("Penumbra GPT from file: $fileName (${bytes.size} bytes)…")
+        val parsed = parseGptBytes(bytes, storage?.blockSize?.toInt(), onLog)
+            ?: return BromResult.Fail("GPT file $fileName did not parse — see the log above. The partition list was not changed.")
+        adoptGptPartitions(parsed, fileName)
+        return BromResult.Ok("${parsed.size} partitions in the device table (from file $fileName)")
+    }
+
+    /**
+     * Read + parse the primary GPT raw (read-offset at 0x0). Returns
+     * the partition list, or null (reason logged) when the read or
+     * the parse fails. LBA size comes from storage-info's block
+     * size when known (4096 on UFS); the other standard size is
+     * tried as a fallback. Both GPT CRCs must verify — a mismatch
+     * is a parse failure, not a warning (same rule as BromGpt).
+     */
+    private fun readRawGptPartitions(onLog: (String) -> Unit): List<GptPartition>? {
+        val rawFile = File(ctx.cacheDir, "brom-gpt-raw.bin")
+        onLog("Penumbra raw GPT: reading the primary GPT (read-offset 0x0, $GPT_RAW_READ_LEN bytes)…")
+        val r = readRawOffset(0L, GPT_RAW_READ_LEN, rawFile, onLog)
+        if (!r.isOk()) {
+            onLog("Penumbra raw GPT: read failed: ${r.text()}")
+            return null
+        }
+        val bytes = try {
+            rawFile.readBytes()
+        } catch (e: Exception) {
+            onLog("Penumbra raw GPT: could not read the temp file: ${e.message}")
+            return null
+        }
+        val blockSize = storage?.blockSize?.toInt()?.takeIf { it == 512 || it == 4096 }
+        val candidates = listOfNotNull(blockSize, 4096, 512).distinct()
+        for (sectorSize in candidates) {
+            if (bytes.size < sectorSize + BromGpt.GPT_HEADER_SIZE) continue
+            val headerBytes = bytes.copyOfRange(sectorSize, sectorSize + BromGpt.GPT_HEADER_SIZE)
+            val header = BromGpt.parseHeader(headerBytes) ?: continue
+            if (header.signature != BromGpt.GPT_SIGNATURE) continue
+            // Signature matched: this is the sector size.
+            if (header.revision != BromGpt.GPT_REVISION) {
+                onLog("Penumbra raw GPT: header at LBA 1 (sector size $sectorSize) has revision 0x${header.revision.toString(16)}, not GPT 1.0 — not a table this parser accepts")
+                return null
+            }
+            val entriesStart = header.partEntryStartLba * sectorSize
+            val entriesLen = header.numPartEntries.toLong() * header.partEntrySize
+            if (entriesStart < 0 || entriesLen <= 0 || header.partEntrySize < BromGpt.GPT_ENTRY_SIZE) {
+                onLog("Penumbra raw GPT: header entry fields look wrong (start LBA ${header.partEntryStartLba}, ${header.numPartEntries} entries x ${header.partEntrySize} bytes)")
+                return null
+            }
+            val entriesBytes: ByteArray
+            if (entriesStart + entriesLen <= bytes.size) {
+                entriesBytes = bytes.copyOfRange(entriesStart.toInt(), (entriesStart + entriesLen).toInt())
+            } else {
+                onLog("Penumbra raw GPT: entries ($entriesLen bytes at 0x${entriesStart.toString(16)}) run past the first read — reading them too…")
+                val entriesFile = File(ctx.cacheDir, "brom-gpt-entries.bin")
+                val er = readRawOffset(entriesStart, entriesLen, entriesFile, onLog)
+                if (!er.isOk()) {
+                    onLog("Penumbra raw GPT: entries read failed: ${er.text()}")
+                    return null
+                }
+                entriesBytes = try {
+                    entriesFile.readBytes()
+                } catch (e: Exception) {
+                    onLog("Penumbra raw GPT: could not read the entries temp file: ${e.message}")
+                    return null
+                }
+                if (entriesBytes.size < entriesLen) {
+                    onLog("Penumbra raw GPT: entries read gave ${entriesBytes.size} bytes, need $entriesLen")
+                    return null
+                }
+            }
+            if (!BromGpt.headerCrcOk(headerBytes, header.headerSize)) {
+                onLog("Penumbra raw GPT: header CRC does not match — the table on the phone may be corrupt")
+                return null
+            }
+            if (BromGpt.crc32(entriesBytes) != header.partEntriesCrc32) {
+                onLog("Penumbra raw GPT: entries CRC does not match — the table on the phone may be corrupt")
+                return null
+            }
+            val parsed = BromGpt.parseEntries(entriesBytes, header, sectorSize)
+            if (parsed.isEmpty()) {
+                onLog("Penumbra raw GPT: header parses (sector size $sectorSize) but no partitions came out of the entries")
+                return null
+            }
+            onLog("Penumbra raw GPT: parsed OK — ${parsed.size} partitions (sector size $sectorSize, both CRCs OK). Raw bytes kept at ${rawFile.absolutePath}")
+            return parsed
+        }
+        onLog("Penumbra raw GPT: no \"EFI PART\" header at LBA 1 for sector sizes ${candidates.joinToString("/")} — the GPT may be damaged or this DA does not allow raw reads")
+        return null
     }
 
     /** Read one partition by name to a file (read-flash). */
     fun readPartition(name: String, outFile: File, onLog: (String) -> Unit): BromResult {
         onLog("Penumbra read-flash $name to ${outFile.name}…")
-        val r = run(listOf("read-flash", name, outFile.absolutePath), onLog)
+        val r = run(listOf("read-flash", name, outFile.absolutePath), onLog, 600_000L, transferInactivityMs)
         if (!r.ok) return failFrom(r.output, "read-flash $name FAILED (exit ${r.exitCode})")
         if (!outFile.exists() || outFile.length() == 0L) {
             return BromResult.Fail("read-flash $name exited 0 but produced no file")
@@ -150,7 +373,7 @@ class PenumbraSession(
     /** Read raw bytes at a flash offset (read-offset). */
     fun readRawOffset(addr: Long, length: Long, outFile: File, onLog: (String) -> Unit): BromResult {
         onLog("Penumbra read-offset 0x${addr.toString(16)} len=$length to ${outFile.name}… (section ${userSection()})")
-        val r = run(listOf("read-offset", "0x${addr.toString(16)}", length.toString(), outFile.absolutePath, "--section", userSection()), onLog)
+        val r = run(listOf("read-offset", "0x${addr.toString(16)}", length.toString(), outFile.absolutePath, "--section", userSection()), onLog, transferTimeoutMs(length), transferInactivityMs)
         if (!r.ok) return failFrom(r.output, "read-offset FAILED (exit ${r.exitCode})")
         if (!outFile.exists() || outFile.length() == 0L) {
             return BromResult.Fail("read-offset exited 0 but produced no file")
@@ -169,13 +392,34 @@ class PenumbraSession(
     fun writePartition(name: String, file: File, onLog: (String) -> Unit): BromResult {
         if (!rootOk(onLog)) return BromResult.Fail("No root on the host phone — flashing needs root")
         onLog("Penumbra write-flash $name <- ${file.name} (${file.length()} bytes)…")
-        val r = run(listOf("write-flash", name, file.absolutePath), onLog)
+        val r = run(listOf("write-flash", name, file.absolutePath), onLog, transferTimeoutMs(file.length()), transferInactivityMs)
         if (!r.ok) return failFrom(r.output, "write-flash $name FAILED (exit ${r.exitCode}) — STOP, no retry")
         return BromResult.Ok("$name: ${file.length()} bytes written")
     }
 
+    /**
+     * Write one GPT-listed partition at its GPT offset (write-offset,
+     * user section). Used for partitions from the raw GPT read, where
+     * name-based write-flash fails on this DA ("Partition not
+     * found"). Address 0 is refused (that is the GPT); a file bigger
+     * than the partition is refused. DA errors (e.g. "Security
+     * deny") are surfaced plainly — never bypassed, never retried.
+     */
+    fun writePartitionOffset(part: GptPartition, file: File, onLog: (String) -> Unit): BromResult {
+        if (part.startByte == 0L) return BromResult.Fail("Refusing to write ${part.name} at address 0 — that is the GPT")
+        if (file.length() > part.sizeBytes) {
+            return BromResult.Fail("File ${file.length()} bytes is bigger than the ${part.name} partition (${part.sizeBytes} bytes) — refusing")
+        }
+        if (!rootOk(onLog)) return BromResult.Fail("No root on the host phone — flashing needs root")
+        onLog("Penumbra write-offset 0x${part.startByte.toString(16)} len=${file.length()} <- ${file.name} (GPT offset, ${part.name}, section ${userSection()})…")
+        val r = run(listOf("write-offset", "0x${part.startByte.toString(16)}", file.length().toString(), file.absolutePath, "--section", userSection()), onLog, transferTimeoutMs(file.length()), transferInactivityMs)
+        if (!r.ok) return failFrom(r.output, "write-offset ${part.name} FAILED (exit ${r.exitCode}) — STOP, no retry")
+        return BromResult.Ok("${part.name} @ 0x${part.startByte.toString(16)}: ${file.length()} bytes written")
+    }
+
     /** Write one scatter plan entry at the scatter's address (1.1.18 SP Flash Tool style). */
     fun writeScatterEntry(entry: ScatterPlanEntry, file: File, onLog: (String) -> Unit): BromResult {
+        if (file.length() == 0L) return BromResult.Fail("File ${file.name} is empty (0 bytes) — nothing to write to ${entry.partition}")
         if (!rootOk(onLog)) return BromResult.Fail("No root on the host phone — flashing needs root")
         val addr = entry.addressFor(storage?.storageType)
         val cap = entry.sizeFor(storage?.storageType)
@@ -190,7 +434,7 @@ class PenumbraSession(
             return writePartition(entry.partition, file, onLog)
         }
         onLog("Penumbra write-offset 0x${addr.toString(16)} len=${file.length()} <- ${file.name} (scatter address, ${entry.partition}, section ${userSection()})…")
-        val r = run(listOf("write-offset", "0x${addr.toString(16)}", file.length().toString(), file.absolutePath, "--section", userSection()), onLog)
+        val r = run(listOf("write-offset", "0x${addr.toString(16)}", file.length().toString(), file.absolutePath, "--section", userSection()), onLog, transferTimeoutMs(file.length()), transferInactivityMs)
         if (!r.ok) return failFrom(r.output, "write-offset ${entry.partition} FAILED (exit ${r.exitCode}) — STOP, no retry")
         return BromResult.Ok("${entry.partition} @ 0x${addr.toString(16)}: ${file.length()} bytes written")
     }
@@ -200,7 +444,7 @@ class PenumbraSession(
         if (addr == 0L) return BromResult.Fail("Address 0 refused — that is the GPT. The blankflash GPT write is the only path that touches address 0.")
         if (!rootOk(onLog)) return BromResult.Fail("No root on the host phone — flashing needs root")
         onLog("Penumbra write-offset 0x${addr.toString(16)} len=${file.length()} <- ${file.name}… (section ${userSection()})")
-        val r = run(listOf("write-offset", "0x${addr.toString(16)}", file.length().toString(), file.absolutePath, "--section", userSection()), onLog)
+        val r = run(listOf("write-offset", "0x${addr.toString(16)}", file.length().toString(), file.absolutePath, "--section", userSection()), onLog, transferTimeoutMs(file.length()), transferInactivityMs)
         if (!r.ok) return failFrom(r.output, "write-offset FAILED (exit ${r.exitCode}) — STOP, no retry")
         return BromResult.Ok("${file.length()} bytes written at 0x${addr.toString(16)}")
     }
@@ -234,22 +478,34 @@ class PenumbraSession(
             val g = writeGptFromPlan(plan, onLog)
             if (!g.isOk()) return g
         }
+        // 2.0.21: 0-byte files in the package (e.g. an empty
+        // proinfo.bin) are skipped, never written as len=0. They also
+        // keep the run off the scatter (Flash Upgrade) path, which
+        // would try to flash the empty file as-is.
+        val emptyEntries = entries.filter { it.file.length() == 0L }
+        for (e in emptyEntries) {
+            onLog("skipped ${e.partition}: empty file in package (${e.fileName}, 0 bytes)")
+        }
+        val writeEntries = entries.filter { it.file.length() > 0L }
         val allSelected = entries.size == plan.entries.size
-        if (allSelected && scatterFile != null && scatterFile.exists()) {
+        if (allSelected && emptyEntries.isEmpty() && scatterFile != null && scatterFile.exists()) {
             onLog("Penumbra scatter (Flash Upgrade, all ${entries.size} entries): ${scatterFile.name}…")
-            val r = run(listOf("scatter", scatterFile.absolutePath), onLog, 600_000L)
+            val totalBytes = entries.sumOf { it.file.length() }
+            val r = run(listOf("scatter", scatterFile.absolutePath), onLog, transferTimeoutMs(totalBytes), transferInactivityMs)
             if (!r.ok) {
                 // The DA may reject the dual-layout scatter; fall back
                 // to the per-entry path instead of failing outright.
+                // (Full Antumbra output already streamed into the log.)
                 onLog("Penumbra scatter FAILED (exit ${r.exitCode}) — falling back to per-entry scatter-address writes (write-offset)")
-                onLog("Scatter failure output (last lines):\n" + r.output.lines().filter { it.isNotBlank() }.takeLast(6).joinToString("\n"))
             } else {
                 return finishBlankflash(onLog)
             }
+        } else if (allSelected && emptyEntries.isNotEmpty()) {
+            onLog("Penumbra: ${emptyEntries.size} empty file(s) in the package — per-entry writes instead of scatter, so the empty ones can be skipped")
         } else if (allSelected) {
             onLog("Penumbra: no scatter file staged — per-entry writes instead of scatter")
         }
-        for (e in entries) {
+        for (e in writeEntries) {
             val r = writeScatterEntry(e, e.file, onLog)
             if (!r.isOk()) return BromResult.Fail("Blankflash STOPPED at ${e.partition}: ${r.text()} — no retry")
             onLog("Blankflash OK: ${e.partition}: ${r.text()}")

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 2.0.15: launcher icon foreground — neon magenta lightning bolt
+     (the title-bar bolt block colour) on the near-black background.
+     Drawn bolt only, no emoji. Bolt sits inside the adaptive-icon
+     safe zone (centre 66 of 108). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- soft glow pass behind the bolt -->
+    <path
+        android:fillColor="#66FF2E88"
+        android:strokeColor="#66FF2E88"
+        android:strokeWidth="5"
+        android:pathData="M60,22 L38,56 L50,56 L44,86 L70,50 L56,50 Z" />
+    <!-- bolt -->
+    <path
+        android:fillColor="#FF2E88"
+        android:pathData="M60,22 L38,56 L50,56 L44,86 L70,50 L56,50 Z" />
+</vector>

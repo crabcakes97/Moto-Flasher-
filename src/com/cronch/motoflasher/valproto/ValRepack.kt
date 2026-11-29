@@ -9,10 +9,9 @@
 // read off the LkImage's partitions, and untouched bytes are spliced from
 // the original container bytes. The Python tool shells out to
 // sign_mtk_cert.py, verify_mtk_image.py and build-part-img.py; here the
-// sign + splice run in-process. Verification (verify_mtk_image.py, 660
-// lines) is NOT part of this port: repack reports verified=false and the
-// caller must run the Python verifier externally until/unless that tool
-// is ported.
+// sign + splice run in-process. Verification (verify_mtk_image.py) is
+// ported as ValVerify (2.0.19): the caller verifies the temp signed block
+// and the final container with it, in the same order as the PC pipeline.
 //
 // NOTE on ValCert: sign_mtk_cert.py operates on the signed-block slice
 // (payload + its certs) and locates CERT2 by img_type 0x02000002 — a field
@@ -66,8 +65,9 @@ object ValRepack {
         val regionStart: Int,
         val regionEnd: Int,
         val signedBlockSize: Int,
-        /** verify_mtk_image.py is not ported; no in-process verification ran. */
-        val verified: Boolean = false,
+        /** The temp signed image (payload + certs, post sign_mtk_cert) —
+         *  the caller runs ValVerify on it before the final container. */
+        val signedBlock: ByteArray,
         val certLog: List<String>,
     )
 
@@ -112,7 +112,7 @@ object ValRepack {
         val signResult = ValCert.sign(unsignedPatched, legacyCert)
         val signedBlock = signResult.signed
         val output = originalContainer.copyOfRange(0, region.start) + signedBlock + originalContainer.copyOfRange(region.end, originalContainer.size)
-        return RepackResult(output, region.start, region.end, signedBlock.size, verified = false, certLog = signResult.info.log)
+        return RepackResult(output, region.start, region.end, signedBlock.size, signedBlock, certLog = signResult.info.log)
     }
 
     fun repackFiles(originalImage: File, patchedPayload: File, output: File, imageName: String = "lk", legacyCert: Boolean = true): RepackResult {

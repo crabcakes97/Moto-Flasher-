@@ -114,8 +114,11 @@ object UiStyle {
     // at call time so the toggle applies immediately.
     var animationsEnabled: Boolean = true
 
-    /** Themes. "neon" is the default — the 2.0.11 phonk/cyberpunk look. */
-    val THEMES = listOf("neon", "ember", "frost")
+    /** Themes. "neon" is the default — the 2.0.11 phonk/cyberpunk look.
+     *  2.0.15 adds bloodline (deep red), toxic (lime green), icebox
+     *  (ice cyan), goldrush (amber/gold) and mono (white/gray) —
+     *  same one-accent-on-near-black language. */
+    val THEMES = listOf("neon", "ember", "frost", "bloodline", "toxic", "icebox", "goldrush", "mono")
 
     fun applyTheme(name: String) {
         when (name) {
@@ -142,6 +145,66 @@ object UiStyle {
                 GREEN = 0xFF69F0AE.toInt(); AMBER = 0xFFFFD600.toInt(); RED = 0xFFFF5252.toInt()
                 LOG_BG = 0xFF02080F.toInt(); LOG_TEXT = 0xFF4DFF88.toInt()
                 INPUT_BG = 0xFF0A1F33.toInt(); INPUT_HINT = 0xFF6E93B0.toInt()
+            }
+            "bloodline" -> { // 2.0.15: deep red on near-black
+                BG = 0xFF0C0305.toInt(); CARD = 0xFF1C0A10.toInt(); CARD_STROKE = 0xFF574048.toInt()
+                TEXT = 0xFFFFEDEE.toInt(); TEXT_DIM = 0xFFB39AA0.toInt()
+                MAGENTA = 0xFFFF1744.toInt(); MAGENTA_PRESSED = 0xFFC4001D.toInt()
+                PURPLE = 0xFFA88F96.toInt(); CYAN = 0xFFFF5252.toInt(); CYAN_DIM = 0xFFD32F2F.toInt()
+                SUN_TOP = 0xFFFF1744.toInt(); SUN_MID = 0xFFFF5252.toInt(); SUN_BOTTOM = 0xFFFF8A80.toInt()
+                DANGER = 0xFFE8112D.toInt(); DANGER_PRESSED = 0xFFA30D20.toInt()
+                GHOST = 0xFF261419.toInt(); GHOST_PRESSED = 0xFF3A2029.toInt()
+                GREEN = 0xFF69F0AE.toInt(); AMBER = 0xFFFFD600.toInt(); RED = 0xFFFF5252.toInt()
+                LOG_BG = 0xFF080203.toInt(); LOG_TEXT = 0xFFFF8A80.toInt()
+                INPUT_BG = 0xFF240810.toInt(); INPUT_HINT = 0xFFC27A86.toInt()
+            }
+            "toxic" -> { // 2.0.15: lime green on near-black
+                BG = 0xFF050A02.toInt(); CARD = 0xFF101C07.toInt(); CARD_STROKE = 0xFF4A5C3D.toInt()
+                TEXT = 0xFFF2FFE8.toInt(); TEXT_DIM = 0xFFA3B396.toInt()
+                MAGENTA = 0xFF76FF03.toInt(); MAGENTA_PRESSED = 0xFF64DD17.toInt()
+                PURPLE = 0xFF93A88C.toInt(); CYAN = 0xFFC6FF00.toInt(); CYAN_DIM = 0xFFAEEA00.toInt()
+                SUN_TOP = 0xFF76FF03.toInt(); SUN_MID = 0xFFC6FF00.toInt(); SUN_BOTTOM = 0xFFEEFF41.toInt()
+                DANGER = 0xFFE8112D.toInt(); DANGER_PRESSED = 0xFFA30D20.toInt()
+                GHOST = 0xFF1A2412.toInt(); GHOST_PRESSED = 0xFF28361C.toInt()
+                GREEN = 0xFF69F0AE.toInt(); AMBER = 0xFFFFD600.toInt(); RED = 0xFFFF5252.toInt()
+                LOG_BG = 0xFF030802.toInt(); LOG_TEXT = 0xFFB2FF59.toInt()
+                INPUT_BG = 0xFF16240A.toInt(); INPUT_HINT = 0xFF8FB573.toInt()
+            }
+            "icebox" -> { // 2.0.15: ice cyan on near-black
+                BG = 0xFF020A0C.toInt(); CARD = 0xFF081A1E.toInt(); CARD_STROKE = 0xFF3D5A5E.toInt()
+                TEXT = 0xFFE8FDFF.toInt(); TEXT_DIM = 0xFF9AB8BC.toInt()
+                MAGENTA = 0xFF18FFFF.toInt(); MAGENTA_PRESSED = 0xFF00B8D4.toInt()
+                PURPLE = 0xFF8FA8AD.toInt(); CYAN = 0xFF84FFFF.toInt(); CYAN_DIM = 0xFF4DD0E1.toInt()
+                SUN_TOP = 0xFF18FFFF.toInt(); SUN_MID = 0xFF84FFFF.toInt(); SUN_BOTTOM = 0xFFE0F7FA.toInt()
+                DANGER = 0xFFE8112D.toInt(); DANGER_PRESSED = 0xFFA30D20.toInt()
+                GHOST = 0xFF122227.toInt(); GHOST_PRESSED = 0xFF1D333A.toInt()
+                GREEN = 0xFF69F0AE.toInt(); AMBER = 0xFFFFD600.toInt(); RED = 0xFFFF5252.toInt()
+                LOG_BG = 0xFF01080A.toInt(); LOG_TEXT = 0xFF84FFFF.toInt()
+                INPUT_BG = 0xFF0A2126.toInt(); INPUT_HINT = 0xFF6E9AA3.toInt()
+            }
+            "goldrush" -> { // 2.0.15: amber/gold on near-black
+                BG = 0xFF0C0802.toInt(); CARD = 0xFF1E1607.toInt(); CARD_STROKE = 0xFF5C4E38.toInt()
+                TEXT = 0xFFFFF6E0.toInt(); TEXT_DIM = 0xFFB8A888.toInt()
+                MAGENTA = 0xFFFFC400.toInt(); MAGENTA_PRESSED = 0xFFFF8F00.toInt()
+                PURPLE = 0xFFADA08C.toInt(); CYAN = 0xFFFFD740.toInt(); CYAN_DIM = 0xFFFFAB00.toInt()
+                SUN_TOP = 0xFFFFC400.toInt(); SUN_MID = 0xFFFFD740.toInt(); SUN_BOTTOM = 0xFFFFECB3.toInt()
+                DANGER = 0xFFE8112D.toInt(); DANGER_PRESSED = 0xFFA30D20.toInt()
+                GHOST = 0xFF261E10.toInt(); GHOST_PRESSED = 0xFF3A2E1A.toInt()
+                GREEN = 0xFF69F0AE.toInt(); AMBER = 0xFFFFD600.toInt(); RED = 0xFFFF5252.toInt()
+                LOG_BG = 0xFF080602.toInt(); LOG_TEXT = 0xFFFFD740.toInt()
+                INPUT_BG = 0xFF241A08.toInt(); INPUT_HINT = 0xFFC2A15E.toInt()
+            }
+            "mono" -> { // 2.0.15: white/gray, no accent color
+                BG = 0xFF0A0A0A.toInt(); CARD = 0xFF161616.toInt(); CARD_STROKE = 0xFF4D4D4D.toInt()
+                TEXT = 0xFFFFFFFF.toInt(); TEXT_DIM = 0xFFA6A6A6.toInt()
+                MAGENTA = 0xFFF5F5F5.toInt(); MAGENTA_PRESSED = 0xFFBDBDBD.toInt()
+                PURPLE = 0xFF9E9E9E.toInt(); CYAN = 0xFFE0E0E0.toInt(); CYAN_DIM = 0xFFBDBDBD.toInt()
+                SUN_TOP = 0xFFF5F5F5.toInt(); SUN_MID = 0xFFBDBDBD.toInt(); SUN_BOTTOM = 0xFF757575.toInt()
+                DANGER = 0xFFE8112D.toInt(); DANGER_PRESSED = 0xFFA30D20.toInt()
+                GHOST = 0xFF1F1F1F.toInt(); GHOST_PRESSED = 0xFF303030.toInt()
+                GREEN = 0xFF69F0AE.toInt(); AMBER = 0xFFFFD600.toInt(); RED = 0xFFFF5252.toInt()
+                LOG_BG = 0xFF050505.toInt(); LOG_TEXT = 0xFFE0E0E0.toInt()
+                INPUT_BG = 0xFF1A1A1A.toInt(); INPUT_HINT = 0xFF8C8C8C.toInt()
             }
             else -> { // neon (default): phonk / cyberpunk bleak
                 BG = 0xFF07040C.toInt(); CARD = 0xFF110A1D.toInt(); CARD_STROKE = 0xFF4A4458.toInt()
@@ -451,7 +514,9 @@ object UiStyle {
         setBackgroundColor(MAGENTA)
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, ctx.dp(2),
-        ).apply { bottomMargin = ctx.dp(10) }
+            // 2.0.15: 8dp to match the 4/8/12/16 spacing rhythm
+            // everywhere else (was 10dp).
+        ).apply { bottomMargin = ctx.dp(8) }
     }
 
     /** Body/description text inside a card. */
@@ -573,6 +638,45 @@ object UiStyle {
     fun rowGhostButton(ctx: Context, text: String, fn: () -> Unit): Button =
         styledButton(ctx, text, PURPLE, GHOST_PRESSED, fn, row = true)
 
+    /** Theme picker button (4 per row). Same single-line recipe as
+     *  the 2.0.14 Val step chips: 10sp text, tight 2dp side padding,
+     *  maxLines 1 — at the old 15sp / 16dp padding the labels wrapped
+     *  mid-word ("BLOO DLIN E") in the quarter-width cells. Measured
+     *  in Exo 2 bold: "BLOODLINE" is ~59dp at 10sp + 0.05 letter
+     *  spacing, inside the ~64dp text area of a 68dp cell at 360dp
+     *  total width (11sp measured ~65dp — too wide). Height and
+     *  vertical padding keep the standing 52dp / 8dp rules. */
+    fun themeButton(ctx: Context, text: String, selected: Boolean, fn: () -> Unit): Button =
+        Button(ctx).apply {
+            this.text = text
+            isAllCaps = true
+            letterSpacing = 0.05f
+            background = if (selected) {
+                chamfered(MAGENTA, MAGENTA_PRESSED, ctx, primary = true)
+            } else {
+                chamfered(PURPLE, GHOST_PRESSED, ctx)
+            }
+            setTextColor(Color.WHITE)
+            applyFont(ctx, this, bold = true)
+            textSize = 10f
+            maxLines = 1
+            setSingleLine(true)
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            minHeight = ctx.dp(52)
+            setPadding(ctx.dp(2), ctx.dp(8), ctx.dp(2), ctx.dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+            ).apply {
+                leftMargin = ctx.dp(4)
+                rightMargin = ctx.dp(4)
+                topMargin = ctx.dp(4)
+                bottomMargin = ctx.dp(4)
+            }
+            addPressFeedback(this)
+            setOnClickListener { fn() }
+        }
+
     /**
      * 2.0.10: button for dense grids (Extras OEM commands, preset rows).
      * Smaller text (13sp) + tight horizontal padding so long one-word
@@ -589,8 +693,10 @@ object UiStyle {
         setTextColor(Color.WHITE)
         applyFont(ctx, this, bold = true)
         textSize = 13f
-        minHeight = ctx.dp(48)
-        setPadding(ctx.dp(8), ctx.dp(10), ctx.dp(8), ctx.dp(10))
+        // 2.0.15: aligned with styledButton — 52dp min height,
+        // 8dp vertical padding (was 48dp / 10dp).
+        minHeight = ctx.dp(52)
+        setPadding(ctx.dp(8), ctx.dp(8), ctx.dp(8), ctx.dp(8))
         layoutParams = LinearLayout.LayoutParams(
             0, LinearLayout.LayoutParams.MATCH_PARENT, 1f,
         ).apply {

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Moto Flasher 2.0.14 — Val chips evened, Flash LK to lk_a, partition-size check, Val bootloader status, log filter, auto-backup toggle, more animations + Settings section (Kyle, 2026-11-27). Same hand build as 2.0.6 (aapt2 + kotlinc + d8). No Gradle.
+# Moto Flasher 2.0.23 — ADB partition pulls (Pull LK etc.) stage in cache and publish to Download/MotoFlasher/pulls/ via BromDownloads instead of landing in Android/data (unreachable from file managers). Everything from 2.0.22 unchanged (lk_a/lk_b pull resolution, named pull-failure causes, Antumbra 300s write timeout, Load GPT from file, verbose logging). Same hand build as 2.0.6 (aapt2 + kotlinc + d8). No Gradle.
 # Keystore lives in this dir only, never inside the APK.
 # Assets (bundled fastboot + adb binaries + .so deps + Antumbra) must be staged first:
 #   assets/fastboot  +  assets/adb  +  assets/lib/*.so  +  assets/rootusb
@@ -26,8 +26,8 @@ TMP=$ROOT/build
 rm -rf "$TMP"
 mkdir -p "$TMP/classes" "$TMP/dex"
 
-ANTUMBRA_SHA=c0257dd7104f9df66bb66371bcf1b44055165f20b4ea1504ee9a3c4bd164fb20
-ANTUMBRA_SIZE=6213928
+ANTUMBRA_SHA=47914bd0b87417cacf85b5abbc7e5faaa9ecad0f9e28cff08906e2e7aa20b979
+ANTUMBRA_SIZE=7286848
 
 # --- stage assets from the toolchain (idempotent; dedupes the 3 libs both
 # binaries share — byte-identical copies, verified in adb-NOTES.md) ---
@@ -139,10 +139,10 @@ PYEOF
 # --- align + sign ---
 "$BT/zipalign" -f 4 "$TMP/unsigned.apk" "$TMP/aligned.apk"
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:cronch123 --key-pass pass:cronch123 \
-    --out "$ROOT/MotoFlasher-2.0.14.apk" "$TMP/aligned.apk"
+    --out "$ROOT/MotoFlasher-2.0.23.apk" "$TMP/aligned.apk"
 
 echo "=== verify ==="
-"$BT/apksigner" verify --print-certs "$ROOT/MotoFlasher-2.0.14.apk"
-"$BT/aapt2" dump badging "$ROOT/MotoFlasher-2.0.14.apk" | head -4
-ls -la "$ROOT/MotoFlasher-2.0.14.apk"
-sha256sum "$ROOT/MotoFlasher-2.0.14.apk"
+"$BT/apksigner" verify --print-certs "$ROOT/MotoFlasher-2.0.23.apk"
+"$BT/aapt2" dump badging "$ROOT/MotoFlasher-2.0.23.apk" | head -4
+ls -la "$ROOT/MotoFlasher-2.0.23.apk"
+sha256sum "$ROOT/MotoFlasher-2.0.23.apk"

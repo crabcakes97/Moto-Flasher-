@@ -1,7 +1,9 @@
 package com.cronch.motoflasher
 
 import android.content.Context
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
 
 /**
  * Runs the bundled adb binary as root — the puller half of the app.
@@ -130,6 +132,58 @@ object Adb {
         val r = Fastboot.runSu(cmd, onLine)
         onLine("adb exit: ${r.exitCode} (adb ${args.joinToString(" ")})")
         return Result(r.exitCode, r.output)
+    }
+
+    /**
+     * 2.0.18: start a LONG-RUNNING adb command (logcat stream,
+     * screenrecord) and hand the caller the live Process so it can
+     * stop it. Same su path + env as run(), but the shell command
+     * starts with `exec` so the su shell is REPLACED by adb —
+     * destroyForcibly() on the returned Process then kills adb
+     * itself, not just a wrapper shell. Output lines stream through
+     * onLine from a reader thread (never the UI thread); onDone
+     * fires once with the exit code when the process ends (stopped
+     * by the caller, device gone, or finished on its own). Returns
+     * null when the process could not start at all.
+     */
+    fun startStream(
+        ctx: Context,
+        args: List<String>,
+        onLine: (String) -> Unit,
+        onDone: (Int) -> Unit,
+    ): Process? {
+        return try {
+            val bin = binFile(ctx)
+            val lib = libDir(ctx)
+            val home = homeDir(ctx)
+            val quoted = args.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
+            val cmd = "HOME='${home.absolutePath}' ANDROID_USER_HOME='${home.absolutePath}' " +
+                "LD_LIBRARY_PATH='${lib.absolutePath}' exec '${bin.absolutePath}' $quoted"
+            onLine("adb cmd: $cmd")
+            val proc = ProcessBuilder("su", "-c", cmd)
+                .redirectErrorStream(true)
+                .start()
+            Thread {
+                var code = -1
+                try {
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            onLine(line!!)
+                        }
+                    }
+                    code = proc.waitFor()
+                } catch (e: Exception) {
+                    onLine("adb stream error: ${e.message}")
+                }
+                onLine("adb stream exit: $code (adb ${args.joinToString(" ")})")
+                onDone(code)
+            }.start()
+            proc
+        } catch (e: Exception) {
+            onLine("adb stream failed to start: ${e.message}")
+            null
+        }
     }
 
     /** Kill any adb server that is running (stale or started without root). */

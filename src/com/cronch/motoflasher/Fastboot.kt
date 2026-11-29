@@ -63,6 +63,11 @@ object Fastboot {
         val lib = libDir(ctx)
         val quoted = args.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
         val cmd = "LD_LIBRARY_PATH='${lib.absolutePath}' '${bin.absolutePath}' $quoted"
+        // 2.0.21: log the full command line (env included) before the
+        // run and the exit code + duration after — same as adb. Every
+        // output line already streams through onLine verbatim.
+        onLine("fastboot cmd: $cmd")
+        val startedMs = System.currentTimeMillis()
         // 1.1.21: fastboot prints "< waiting for any device >" and then
         // BLOCKS forever when it cannot talk to a device — and runSu
         // does waitFor() with no timeout, so the command hangs and the
@@ -73,6 +78,7 @@ object Fastboot {
             line.contains("waiting for any device", ignoreCase = true) ||
                 line.contains("waiting for device", ignoreCase = true)
         })
+        onLine("fastboot exit: ${r.exitCode} (${System.currentTimeMillis() - startedMs}ms) (fastboot ${args.joinToString(" ")})")
         // 2.0.12: reboot-family false failure (Kyle, on-device: the
         // phone DID reboot but the log said FAILED). The LK reboots
         // before/without the OKAY reaching the host, USB drops, and

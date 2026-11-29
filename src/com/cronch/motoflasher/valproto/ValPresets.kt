@@ -263,9 +263,9 @@ object ValPresets {
 
     /** CERT2 re-sign + exact-size trim for GZ images (port of _gz_sign_and_finish).
      *  The Python flow then runs verify_mtk_image.py and requires Result:
-     *  VALID; that verifier is NOT ported, so this returns the trimmed bytes
-     *  with verified=false and the caller must verify externally. */
-    data class GzResult(val output: ByteArray, val verified: Boolean = false, val certLog: List<String>)
+     *  VALID; ValVerify (2.0.19) runs the same checks in-process and the
+     *  verdict lands in [GzResult.verified] with the full log. */
+    data class GzResult(val output: ByteArray, val verified: Boolean = false, val certLog: List<String>, val verifyLog: List<String> = emptyList())
 
     fun gzSignAndFinish(patched: ByteArray, inputLen: Int): GzResult {
         val signResult = ValCert.sign(patched, legacy = false)
@@ -275,7 +275,8 @@ object ValPresets {
         if (signed.copyOfRange(inputLen, signed.size).any { it != 0.toByte() }) {
             throw IllegalStateException("cert growth overwrote non-padding bytes; refusing")
         }
-        return GzResult(trimmed, verified = false, certLog = signResult.info.log)
+        val verify = ValVerify.verify(trimmed)
+        return GzResult(trimmed, verified = verify.valid, certLog = signResult.info.log, verifyLog = verify.lines)
     }
 
     fun runGzCanary(args: PresetArgs): Int {
@@ -295,7 +296,7 @@ object ValPresets {
         println()
         println("Done (gz-canary, 1 byte + re-sign, exact size kept)")
         println("Patched image: $output")
-        println("Note    : verify_mtk_image.py not ported; Result: VALID not checked in-process.")
+        for (line in result.verifyLog) println(line)
         return 0
     }
 
@@ -321,7 +322,7 @@ object ValPresets {
         println()
         println("Done (gz-range, 8 bytes + re-sign, exact size kept)")
         println("Patched image: $output")
-        println("Note    : verify_mtk_image.py not ported; Result: VALID not checked in-process.")
+        for (line in result.verifyLog) println(line)
         return 0
     }
 
@@ -349,7 +350,7 @@ object ValPresets {
         println()
         println("Done (scp-bridge PoC: 1 byte + re-sign)")
         println("Patched image: $output")
-        println("Note    : verify_mtk_image.py not ported; Result: VALID not checked in-process.")
+        for (line in ValVerify.verify(repack.output, SCP_PART).lines) println(line)
         println("Flash ONLY to the inactive scp slot (scp_b when on _a) with Send+Write OKAY.")
         return 0
     }
@@ -438,7 +439,7 @@ object ValPresets {
         println("Analysis dir : $analysisDir")
         println("Patched bin  : $patchedBin")
         println("Patched image: $output")
-        println("Note    : repack CERT2 re-signed in-process; verify_mtk_image.py not ported, Result: VALID not checked in-process.")
+        for (line in ValVerify.verify(repack.output, args.name).lines) println(line)
         return 0
     }
 }

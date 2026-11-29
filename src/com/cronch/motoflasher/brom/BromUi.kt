@@ -26,7 +26,8 @@
 // - Partition selection is per-plan-load, in-memory only: all 11
 //   partitions checked by default, GPT unchecked by default.
 // - The device partition list comes FROM THE DEVICE's own GPT
-//   (antumbra pgpt), never from the scatter file.
+//   (raw GPT read + parse; the DA's pgpt list is the fallback),
+//   never from the scatter file.
 // - Finished files publish to Download/MotoFlasher/ (BromDownloads).
 // - Root is re-checked FRESH on every write (1.1.19 lesson).
 //
@@ -66,6 +67,7 @@ class BromUi(
         const val REQ_BROM_AUTH = 12
         const val REQ_BROM_WRITE_FILE = 13
         const val REQ_BROM_BLANKFLASH_FOLDER = 14
+        const val REQ_BROM_GPT_FILE = 15
     }
 
     private var blankflashPlan: ScatterPlan? = null
@@ -76,6 +78,10 @@ class BromUi(
     private var blankflashCheckboxes = mutableListOf<CheckBox>()
     private var blankflashGptCheckbox: CheckBox? = null
     private var devicePartitions = listOf<GptPartition>()
+    // 2.0.21: GPT loaded from a file (stock ROM pgpt). Kept here so
+    // it can be adopted into a session created after the pick.
+    private var gptFileName: String? = null
+    private var gptFileParts: List<GptPartition>? = null
     private var deviceCheckboxes = mutableListOf<CheckBox>()
     private var daFile: File? = null
     private var authFile: File? = null
@@ -166,17 +172,18 @@ class BromUi(
         )
         gateText = UiStyle.status(activity, "Optional. Buttons always work.")
         card.addView(gateText)
-        card.addView(UiStyle.actionButton(activity, "Check GPT (pgpt)") { checkGpt() })
+        card.addView(UiStyle.actionButton(activity, "Check GPT") { checkGpt() })
 
         card = section(
             root, "Device partitions",
-            "The table is read from the phone. Check the partitions you want, then read, write, or erase.",
+            "The table is read from the phone, or loaded from a GPT file (pgpt from a stock ROM). Check the partitions you want, then read, write, or erase.",
         )
-        deviceGptText = UiStyle.status(activity, "No GPT read yet. Connect first.")
+        deviceGptText = UiStyle.status(activity, "No GPT read yet. Connect first, or load a GPT file.")
         card.addView(deviceGptText)
         deviceCheckContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         card.addView(deviceCheckContainer)
         card.addView(UiStyle.actionButton(activity, "Read partitions") { readDevicePartitions() })
+        card.addView(UiStyle.actionButton(activity, "Load GPT from file") { pickDocument(REQ_BROM_GPT_FILE) })
         card.addView(UiStyle.actionButton(activity, "Read selected") { readSelectedDevicePartitions() })
         card.addView(UiStyle.dangerButton(activity, "Write selected") { writeSelectedDevicePartitions() })
         card.addView(UiStyle.dangerButton(activity, "Erase selected") { eraseSelectedDevicePartitions() })
@@ -253,6 +260,8 @@ class BromUi(
         when (requestCode) {
             REQ_BROM_DA, REQ_BROM_AUTH -> {
                 Thread {
+                    val pickedName = displayName(uri)
+                    blog("BROM picked ${if (requestCode == REQ_BROM_DA) "DA" else "auth"} file: $pickedName")
                     val name = if (requestCode == REQ_BROM_DA) "da.bin" else "auth.auth"
                     val staged = copyUriToPrivate(uri, name) ?: run {
                         blog("BROM ERROR: could not copy picked file")
@@ -288,6 +297,10 @@ class BromUi(
                         blog("BROM write file picked: $name (${staged.length()} bytes, sha256=$sha)")
                     }
                 }.start()
+                return true
+            }
+            REQ_BROM_GPT_FILE -> {
+                loadGptFile(uri)
                 return true
             }
             REQ_BROM_BLANKFLASH_FOLDER -> {
@@ -338,6 +351,7 @@ class BromUi(
             activity.contentResolver.openInputStream(uri)?.use { input ->
                 out.outputStream().use { output -> input.copyTo(output) }
             } ?: return null
+            blog("BROM staged: picked file -> ${out.absolutePath} (${out.length()} bytes)")
             out
         } catch (e: Exception) {
             blog("BROM ERROR copying $name to app-private storage: ${e.message}")
@@ -351,6 +365,7 @@ class BromUi(
             activity.contentResolver.openInputStream(uri)?.use { input ->
                 out.outputStream().use { output -> input.copyTo(output) }
             } ?: return null
+            blog("BROM staged: $name -> ${out.absolutePath} (${out.length()} bytes)")
             out
         } catch (e: Exception) {
             blog("BROM ERROR staging $name: ${e.message}")
@@ -479,6 +494,14 @@ class BromUi(
                         break
                     }
                     blog("BROM connected. ${probe.text()}")
+                    // 2.0.21: a GPT loaded from file before connecting
+                    // becomes this session's partition table.
+                    val fileParts = gptFileParts
+                    val fileName = gptFileName
+                    if (fileParts != null && fileName != null) {
+                        s.adoptGptPartitions(fileParts, fileName)
+                        blog("BROM connected: using the GPT from file $fileName (${fileParts.size} partitions) as the device table")
+                    }
                     activity.runOnUiThread {
                         bromText.text = "Connected — ${probe.text()}"
                         bromText.setLed(UiStyle.Status.OK)
@@ -524,7 +547,7 @@ class BromUi(
             blog("BROM Check GPT: no session — connect first")
             return
         }
-        blog("BROM Check GPT: reading GPT via Antumbra pgpt…")
+        blog("BROM Check GPT: reading the GPT from the phone (raw GPT read, pgpt fallback)…")
         Thread {
             try {
                 val r = s.readDevicePartitions { blog(it) }
@@ -577,7 +600,7 @@ class BromUi(
             return
         }
         revealLogFn()
-        blog("BROM device partitions: reading the GPT from the device via Antumbra pgpt…")
+        blog("BROM device partitions: reading the GPT from the device (raw GPT read, pgpt fallback)…")
         Thread {
             try {
                 val r = s.readDevicePartitions { blog(it) }
@@ -595,24 +618,88 @@ class BromUi(
                     return@Thread
                 }
                 val parts = s.gptPartitions()
+                val header = when {
+                    s.partsFromFile != null ->
+                        "Device GPT: ${parts.size} partitions (from file ${s.partsFromFile}) — check what you want to act on:"
+                    s.partsFromRawGpt ->
+                        "Device GPT: ${parts.size} partitions (read from phone) — check what you want to act on:"
+                    else ->
+                        "Device GPT: ${parts.size} partitions (DA list only — raw GPT read failed, see log) — check what you want to act on:"
+                }
                 activity.runOnUiThread {
-                    devicePartitions = parts
-                    deviceGptText.text = "Device GPT: ${parts.size} partitions (from the phone, not the scatter) — check what you want to act on:"
-                    deviceCheckContainer.removeAllViews()
-                    deviceCheckboxes.clear()
-                    for (p in parts) {
-                        val box = UiStyle.styledCheckBox(
-                            activity,
-                            "${p.name} — start 0x${p.startByte.toString(16)} — ${p.sizeBytes} bytes",
-                            false,
-                        ) {}
-                        deviceCheckboxes.add(box)
-                        deviceCheckContainer.addView(box)
-                    }
+                    showDevicePartitions(parts, header)
                     Toast.makeText(activity, "Device GPT: ${parts.size} partitions", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 blog("BROM device partitions FAILED: ${e.message}")
+            }
+        }.start()
+    }
+
+    /** Fill the device-partition checkbox list + header. UI thread only. */
+    private fun showDevicePartitions(parts: List<GptPartition>, header: String) {
+        devicePartitions = parts
+        deviceGptText.text = header
+        deviceCheckContainer.removeAllViews()
+        deviceCheckboxes.clear()
+        for (p in parts) {
+            val box = UiStyle.styledCheckBox(
+                activity,
+                "${p.name} — start 0x${p.startByte.toString(16)} — ${p.sizeBytes} bytes",
+                false,
+            ) {}
+            deviceCheckboxes.add(box)
+            deviceCheckContainer.addView(box)
+        }
+    }
+
+    /**
+     * 2.0.21: load the partition table from a GPT file (pgpt from a
+     * stock ROM). For DAs that refuse all reads. Works before or
+     * after Connect: the list shows right away, and a session
+     * created later adopts it (see connectSession). Offset
+     * reads/writes then resolve against it like the raw-GPT path.
+     */
+    private fun loadGptFile(uri: Uri) {
+        revealLogFn()
+        Thread {
+            try {
+                val name = displayName(uri)
+                val staged = copyUriToCache(uri, name) ?: run {
+                    blog("BROM GPT file FAILED: could not copy $name")
+                    return@Thread
+                }
+                val bytes = staged.readBytes()
+                val sha = Fastboot.sha256(staged)
+                blog("BROM GPT file picked: $name (${bytes.size} bytes, sha256=$sha)")
+                val hint = session?.storageInfo()?.blockSize?.toInt()
+                val parsed = PenumbraSession.parseGptBytes(bytes, hint) { blog(it) }
+                if (parsed == null) {
+                    blog("BROM GPT file FAILED: $name did not parse — the partition list was not changed")
+                    activity.runOnUiThread {
+                        Toast.makeText(activity, "GPT file did not parse — see log", Toast.LENGTH_LONG).show()
+                    }
+                    return@Thread
+                }
+                gptFileName = name
+                gptFileParts = parsed
+                for (p in parsed) blog("  GPT: ${p.name} start=0x${p.startByte.toString(16)} size=${p.sizeBytes} bytes")
+                val s = session
+                if (s != null) {
+                    s.adoptGptPartitions(parsed, name)
+                    blog("BROM GPT file loaded: ${parsed.size} partitions from $name — reads/writes now resolve by GPT offset")
+                } else {
+                    blog("BROM GPT file loaded: ${parsed.size} partitions from $name — no session yet; it will be used when you connect")
+                }
+                activity.runOnUiThread {
+                    showDevicePartitions(
+                        parsed,
+                        "Device GPT: ${parsed.size} partitions (from file $name) — check what you want to act on:",
+                    )
+                    Toast.makeText(activity, "GPT from file: ${parsed.size} partitions", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                blog("BROM GPT file FAILED: ${e.message}")
             }
         }.start()
     }
@@ -635,7 +722,14 @@ class BromUi(
             try {
                 for (p in selected) {
                     val tmp = File(activity.cacheDir, "brom-read-${p.name}.img")
-                    val r = s.readPartition(p.name, tmp) { blog(it) }
+                    // 2.0.20: partitions from the raw GPT read are read
+                    // by GPT offset (name-based read-flash fails on
+                    // this DA); the pgpt fallback list keeps name reads.
+                    val r = if (s.partsFromRawGpt) {
+                        s.readRawOffset(p.startByte, p.sizeBytes, tmp) { blog(it) }
+                    } else {
+                        s.readPartition(p.name, tmp) { blog(it) }
+                    }
                     if (!r.isOk() || !tmp.exists() || tmp.length() == 0L) {
                         blog("BROM read selected FAILED at ${p.name}: ${r.text()} — stopping, no retry")
                         activity.runOnUiThread {
@@ -696,7 +790,12 @@ class BromUi(
                         blog("BROM write selected: ${p.name} from ${file.name} (${file.length()} bytes)")
                         val r = try {
                             val entry = scatterEntryFor(p.name)
-                            if (entry != null) s.writeScatterEntry(entry, file) { blog(it) }
+                            // 2.0.20: partitions from the raw GPT read
+                            // are written at their GPT offset; the pgpt
+                            // fallback list keeps the old routing
+                            // (scatter entry, else name-based).
+                            if (s.partsFromRawGpt) s.writePartitionOffset(p, file) { blog(it) }
+                            else if (entry != null) s.writeScatterEntry(entry, file) { blog(it) }
                             else s.writePartition(p.name, file) { blog(it) }
                         } catch (e: Exception) {
                             blog("BROM write selected stopped: ${p.name} failed mid-write (${e.message}) — USB disconnect or DA error. No retry: a partial write must not be re-run blind.")
@@ -914,7 +1013,22 @@ class BromUi(
         Thread {
             try {
                 val tmp = File(activity.cacheDir, "brom-read-$part.img")
-                val r = s.readPartition(part, tmp) { blog(it) }
+                // 2.0.20: when the device GPT was read raw and this
+                // name is in it, read by GPT offset (name-based
+                // read-flash fails on this DA).
+                val gptPart = if (s.partsFromRawGpt) {
+                    devicePartitions.firstOrNull { it.name.equals(part, ignoreCase = true) }
+                } else {
+                    null
+                }
+                if (gptPart != null) {
+                    blog("BROM read: $part is in the device GPT at 0x${gptPart.startByte.toString(16)} (${gptPart.sizeBytes} bytes) — reading by offset")
+                }
+                val r = if (gptPart != null) {
+                    s.readRawOffset(gptPart.startByte, gptPart.sizeBytes, tmp) { blog(it) }
+                } else {
+                    s.readPartition(part, tmp) { blog(it) }
+                }
                 if (!r.isOk() || !tmp.exists() || tmp.length() == 0L) {
                     blog("BROM read FAILED: $part: ${r.text()} — no file produced")
                     activity.runOnUiThread {
@@ -963,11 +1077,22 @@ class BromUi(
             "\nScatter address: 0x${scatterEntry.scatterLinearStart.toString(16)} " +
                 "(writes at the scatter address, no GPT read)"
         } else ""
+        // 2.0.20: when the device GPT was read raw and this name is
+        // in it (and no scatter entry claims it), the write goes to
+        // the phone's GPT offset.
+        val gptPart = if (session?.partsFromRawGpt == true) {
+            devicePartitions.firstOrNull { it.name.equals(part, ignoreCase = true) }
+        } else {
+            null
+        }
+        val gptNote = if (scatterEntry == null && gptPart != null) {
+            "\nGPT offset: 0x${gptPart.startByte.toString(16)} (writes at the phone's GPT offset)"
+        } else ""
         confirmFn(
             "Write $part?",
             "Operation: antumbra write $part from ${writeFileName ?: file.name}\n" +
                 "Size: ${file.length()} bytes\nSHA-256: $writeFileSha\n" +
-                "Writes are verified by read-back.$boot1Note$scatterNote\n\n" +
+                "Writes are verified by read-back.$boot1Note$scatterNote$gptNote\n\n" +
                 "There is no backup of this partition. This overwrites it.$brickNote",
         ) { runSingleWrite(part, file) }
     }
@@ -984,7 +1109,13 @@ class BromUi(
                 blog("BROM write: $part from ${file.name} (${file.length()} bytes)")
                 val r = try {
                     val entry = scatterEntryFor(part)
+                    val gptPart = if (s.partsFromRawGpt) {
+                        devicePartitions.firstOrNull { it.name.equals(part, ignoreCase = true) }
+                    } else {
+                        null
+                    }
                     if (entry != null) s.writeScatterEntry(entry, file) { blog(it) }
+                    else if (gptPart != null) s.writePartitionOffset(gptPart, file) { blog(it) }
                     else s.writePartition(part, file) { blog(it) }
                 } catch (e: Exception) {
                     blog("BROM write stopped: $part failed mid-write (${e.message}) — USB disconnect or DA error. No retry: a partial write must not be re-run blind.")
@@ -1044,6 +1175,7 @@ class BromUi(
                             out.outputStream().use { output -> input.copyTo(output) }
                         } ?: continue
                         staged++
+                        blog("BROM blankflash: staged $name -> ${out.absolutePath} (${out.length()} bytes)")
                     } catch (e: Exception) {
                         blog("BROM blankflash: could not stage $name (${e.message}) — skipped")
                     }

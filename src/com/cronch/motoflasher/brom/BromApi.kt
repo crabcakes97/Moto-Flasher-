@@ -15,7 +15,8 @@
 //   never greyed out; any DA/auth file is accepted, no checks.
 // - battery check removed from the BROM half (1.1.11).
 // - error messages state the real failure; verbose live-scrolling log.
-// - partitions come FROM the device (antumbra pgpt), never the scatter.
+// - partitions come FROM the device (raw GPT read, pgpt fallback),
+//   never the scatter.
 // - finished files land in /sdcard/Download/MotoFlasher/.
 // - root is re-checked FRESH on every write (the 1.1.19 lesson).
 package com.cronch.motoflasher.brom

@@ -44,8 +44,21 @@ import java.security.MessageDigest
 object Penumbra {
     const val VERSION = "2.0.0"
     const val COMMIT = "f721520"
-    const val EXPECTED_SHA256 = "c0257dd7104f9df66bb66371bcf1b44055165f20b4ea1504ee9a3c4bd164fb20"
-    const val EXPECTED_SIZE: Long = 6213928L
+    // 2.0.21: rebuilt Antumbra (write-offset fix + 300 s write
+    // timeout + RUST_LOG/debug-to-stdout logger). Old pin c0257dd7…
+    // (6,213,928 B) backed up at penumbra-eval/antumbra-2.0.0-writeoffsetfix.
+    const val EXPECTED_SHA256 = "47914bd0b87417cacf85b5abbc7e5faaa9ecad0f9e28cff08906e2e7aa20b979"
+    const val EXPECTED_SIZE: Long = 7286848L
+    /**
+     * 2.0.21: full-detail logging (Settings "Verbose log", default ON).
+     * ON: every Antumbra run gets `-v` + `RUST_LOG=debug`, so the log
+     * shows info + debug lines (the binary prints debug to stdout as
+     * well as its antumbra.log file). OFF: no -v, no RUST_LOG — info
+     * lines only. Set from MainActivity prefs at startup.
+     */
+    @Volatile
+    var verboseLog: Boolean = true
+
     const val VID_MTK: Int = 0x0E8D
     const val PRELOADER_PID: Int = 0x2000
     const val BROM_PID: Int = 0x0003
@@ -141,10 +154,14 @@ object Penumbra {
         head += "--vid"; head += "0x%04X".format(VID_MTK)
         if (da != null) { head += "-d"; head += da.absolutePath }
         if (auth != null) { head += "-a"; head += auth.absolutePath }
-        head += "-v"
+        // 2.0.21: verbose log ON (default) = -v + RUST_LOG=debug, so
+        // the log carries Antumbra's debug lines too, PC-style. The
+        // env is part of the logged command line below.
+        if (verboseLog) head += "-v"
         val all = head + cmdArgs
         val quoted = all.joinToString(" ") { shellQuote(it) }
-        val cmd = "cd ${shellQuote(dir.absolutePath)} && HOME=${shellQuote(dir.absolutePath)} ${shellQuote(bin.absolutePath)} $quoted"
+        val rustLog = if (verboseLog) "RUST_LOG=debug " else ""
+        val cmd = "cd ${shellQuote(dir.absolutePath)} && HOME=${shellQuote(dir.absolutePath)} $rustLog${shellQuote(bin.absolutePath)} $quoted"
         return runSuWithWatchdog(cmd, onLine, timeoutMs, inactivityTimeoutMs)
     }
 

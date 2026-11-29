@@ -323,7 +323,7 @@ object BromScatter {
             val size = file.length()
             val sha = sha256(file)
             if (size == 0L) {
-                warnings.add("$partition file $fileName is empty (0 bytes) in this package.")
+                warnings.add("$partition file $fileName is empty (0 bytes) in this package — it will be skipped at write time.")
             }
             val detail = details[partition]
             val region = detail?.region ?: ""

@@ -7,6 +7,8 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -39,10 +41,12 @@ import com.cronch.motoflasher.valproto.ValKeygen
 import com.cronch.motoflasher.valproto.ValPatcher
 import com.cronch.motoflasher.valproto.ValPresets
 import com.cronch.motoflasher.valproto.ValRepack
+import com.cronch.motoflasher.valproto.ValVerify
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.io.PrintStream
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
@@ -78,6 +82,14 @@ class MainActivity : Activity() {
     private val REQ_LK_FILE = 6
     // 2.0.13: boot image inspector picker (read-only).
     private val REQ_BOOT_INSPECT = 7
+    // 2.0.15: Extras Disable verity vbmeta picker.
+    private val REQ_VBMETA_IMG = 8
+    // 2.0.18: ADB toolbox pickers (install APK / sideload ZIP / push file).
+    private val REQ_ADB_INSTALL = 9
+    private val REQ_ADB_SIDELOAD = 10
+    private val REQ_ADB_PUSH = 11
+    // 2.0.19: standalone Val verify picker (verify_mtk_image.py port).
+    private val REQ_VAL_VERIFY = 12
 
     // 2.0.1 tabs: Home / Flash / BROM / Val / More. 2.0.7 adds the ADB tab.
     // 2.0.8 adds the Extras tab (LK commands).
@@ -111,7 +123,14 @@ class MainActivity : Activity() {
     private val watcherHandler = Handler(Looper.getMainLooper())
     private var watcherRunning = false
     @Volatile private var lastSerial: String? = null
+    // 2.0.22: plain-words cause of the last failed partition pull
+    // (set by pullPartitionBlocking, read by its callers).
+    @Volatile private var lastPullError: String? = null
     private val deviceInfoCache = mutableMapOf<String, Pair<String, String>>()
+    // 2.0.15: last battery voltage read by the Extras Battery
+    // button (raw getvar value). Empty until read — the Home
+    // readout only shows it when a real value exists.
+    @Volatile private var lastBatteryVoltage: String = ""
     private val watcherTick = object : Runnable {
         override fun run() {
             watcherPoll()
@@ -180,6 +199,65 @@ class MainActivity : Activity() {
     // 2.0.7: ADB tab widgets.
     private lateinit var adbInput: EditText
     private lateinit var adbStatusText: TextView
+    // 2.0.18: ADB toolbox widgets (logcat / screenshot / record /
+    // install / sideload / files / device / wireless / remote keys)
+    // + the button refs the active-pulse helper animates while
+    // their operation runs.
+    private lateinit var adbRunBtn: Button
+    private lateinit var adbShellBtn: Button
+    private lateinit var logcatFilterInput: EditText
+    private lateinit var logcatRecDot: View
+    private lateinit var logcatStatusText: TextView
+    private lateinit var logcatStartBtn: Button
+    private lateinit var screenshotBtn: Button
+    private lateinit var recordRecDot: View
+    private lateinit var recordStatusText: TextView
+    private lateinit var recordStartBtn: Button
+    private lateinit var installBtn: Button
+    private lateinit var sideloadBtn: Button
+    private lateinit var pushBtn: Button
+    private lateinit var adbPullPathInput: EditText
+    private lateinit var pullBtn: Button
+    private lateinit var adbInfoText: TextView
+    private lateinit var deviceInfoBtn: Button
+    private lateinit var appListBtn: Button
+    private lateinit var adbPkgInput: EditText
+    private lateinit var uninstallBtn: Button
+    private lateinit var clearBtn: Button
+    private lateinit var adbWirelessInput: EditText
+    private lateinit var connectBtn: Button
+    private lateinit var disconnectBtn: Button
+    private lateinit var adbSendTextInput: EditText
+    private lateinit var sendTextBtn: Button
+    private lateinit var homeKeyBtn: Button
+    private lateinit var backKeyBtn: Button
+    private lateinit var powerKeyBtn: Button
+    private lateinit var volUpBtn: Button
+    private lateinit var volDownBtn: Button
+    // 2.0.18: white shutter-flash overlay for screenshots (sits on
+    // top of the content frame, never clickable, alpha 0 at rest).
+    private lateinit var flashOverlay: View
+    // 2.0.18: logcat stream state. The reader thread (Adb.startStream)
+    // queues raw lines; a UI-thread drain moves them into the main
+    // log (LOGCAT: prefix, filter applied) every 250ms so a chatty
+    // device can never flood the UI thread. The main log's own
+    // 2000-line cap bounds what is retained.
+    @Volatile private var logcatProc: Process? = null
+    private val logcatQueue = ConcurrentLinkedQueue<String>()
+    private val logcatHandler = Handler(Looper.getMainLooper())
+    private val logcatDrain = object : Runnable {
+        override fun run() {
+            drainLogcatNow()
+            if (logcatProc != null) logcatHandler.postDelayed(this, 250)
+        }
+    }
+    private var logcatPulse: ValueAnimator? = null
+    // 2.0.18: screenrecord stream state (same start/stop shape).
+    @Volatile private var recordProc: Process? = null
+    private var recordPulse: ValueAnimator? = null
+    // 2.0.18: per-button active pulses (alpha 0.55..1 while the
+    // button's operation runs; gated by the Animations setting).
+    private val buttonPulses = mutableMapOf<View, ValueAnimator>()
     // 2.0.8: Extras tab argument box (partition / getvar name / slot),
     // and the Flash-all "add erase step" box.
     private lateinit var extrasArgInput: EditText
@@ -202,6 +280,11 @@ class MainActivity : Activity() {
     private val checkBoxes = mutableListOf<CheckBox>()
 
     private val logBuf = StringBuilder()
+    // 2.0.21: the COMPLETE log, never trimmed. logBuf above is the
+    // on-screen window (oldest lines drop past 2000 so the view stays
+    // fast); Copy log / Save log use this full buffer, so a saved
+    // log always has every line, PC-style.
+    private val logBufFull = StringBuilder()
     private var logLines = 0
     private var followLog = true
     private lateinit var followButton: Button
@@ -351,6 +434,8 @@ class MainActivity : Activity() {
         // so every builder and animation helper sees them from the
         // first frame. Defaults = the pre-2.0.14 behavior.
         UiStyle.animationsEnabled = prefs.getBoolean("animations", true)
+        // 2.0.21: full-detail logging is the default (Settings toggle).
+        Penumbra.verboseLog = prefs.getBoolean("verbose_log", true)
         followLog = prefs.getBoolean("follow_at_launch", true)
         autoBackup = prefs.getBoolean("auto_backup", false)
         if (prefs.getBoolean("keep_screen_on", false)) {
@@ -376,7 +461,9 @@ class MainActivity : Activity() {
 
         fun tabRoot(): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 24, 24, 24)
+            // 2.0.15: dp now (was raw 24px, ~9dp on a dense screen
+            // and inconsistent with the dp spacing everywhere else).
+            setPadding(dp(12), dp(12), dp(12), dp(12))
         }
         val homeRoot = tabRoot()
         val flashRoot = tabRoot()
@@ -427,6 +514,20 @@ class MainActivity : Activity() {
             addView(content)
             addView(edgeFlash)
         }
+        // 2.0.18: white shutter flash for screenshots — a plain
+        // white sheet over the content, alpha 0 at rest, flashed
+        // to 1 and faded out on capture. Never clickable.
+        flashOverlay = View(this).apply {
+            setBackgroundColor(Color.WHITE)
+            alpha = 0f
+            isClickable = false
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        contentFrame.addView(flashOverlay)
         shell.addView(contentFrame)
 
         tabBar = UiStyle.tabBar(
@@ -464,6 +565,17 @@ class MainActivity : Activity() {
         card.addView(UiStyle.ghostButton(this, "Getvar all") { getvarAll() })
         deviceText = UiStyle.ledStatus(this, "No device")
         card.addView(deviceText)
+        // 2.0.15: tap the readout to copy the serial.
+        deviceText.setOnClickListener {
+            val s = lastSerial
+            if (s.isNullOrEmpty()) {
+                toast("No serial to copy")
+            } else {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("moto-flasher-serial", s))
+                toast("Serial copied")
+            }
+        }
 
         section(flashRoot, "Flash one partition")
         partInput = UiStyle.input(this, "partition name")
@@ -590,7 +702,7 @@ class MainActivity : Activity() {
         val septVal = UiStyle.ledStatus(this, "Can't unlock bootloader with Val on units with the September patch — it's patched.")
         septVal.setStatus(UiStyle.Status.WAIT)
         card.addView(septVal)
-        card.addView(UiStyle.body(this, "Pulls the LK, patches it, and flashes it back. The patched file is checked before flashing. CERT2 is not checked in the app."))
+        card.addView(UiStyle.body(this, "Pulls the LK, patches it, and flashes it back. The patched file is verified in the app (CERT1/CERT2 signatures and hashes) before flashing."))
         lkStatusText = UiStyle.ledStatus(this, "No LK file analyzed yet.")
         card.addView(lkStatusText)
         // 2.0.14: one-tap bootloader status (securestate / unlocked /
@@ -608,6 +720,9 @@ class MainActivity : Activity() {
         }
         card.addView(flowRow)
         card.addView(UiStyle.actionButton(this, "Pull LK + analyze") { pullPartition("lk") })
+        // 2.0.15: the pull runs `adb shell su -c dd` on the target,
+        // so the target Moto must be temp-rooted.
+        card.addView(UiStyle.body(this, "Pulling the LK needs temp root on the Moto you're pulling from."))
         valPresetInput = UiStyle.input(this, "preset", "unlock-serial")
         card.addView(valPresetInput)
         // 2.0.10: FRP presets as taps that fill the preset box.
@@ -629,6 +744,8 @@ class MainActivity : Activity() {
         valSecretInput = UiStyle.input(this, "key token secret", "Valeria")
         card.addView(valSecretInput)
         card.addView(UiStyle.actionButton(this, "Analyze + patch") { runValPatch() })
+        // 2.0.16: patched outputs publish to Download/MotoFlasher/val/.
+        card.addView(UiStyle.body(this, "Patched LK saves to Download/MotoFlasher/val/"))
         valSerialInput = UiStyle.input(this, "device serial")
         card.addView(valSerialInput)
         card.addView(UiStyle.actionButton(this, "Get serial") { getValSerial() })
@@ -638,6 +755,9 @@ class MainActivity : Activity() {
         card.addView(UiStyle.body(this, "Flash the patched LK below. The key goes to the unlock box. If unlock fails, type the key from a PC."))
         card.addView(UiStyle.actionButton(this, "Pick LK file") { pickFile(REQ_LK_FILE) })
         card.addView(UiStyle.actionButton(this, "Analyze LK file") { analyzeLkFile() })
+        // 2.0.19: standalone CERT1/CERT2 verifier (verify_mtk_image.py port) —
+        // pick any signed .img and get the full check in the log.
+        card.addView(UiStyle.actionButton(this, "Verify image") { pickFile(REQ_VAL_VERIFY) })
         card.addView(UiStyle.actionButton(this, "Extract lk payload") { extractLkPayload() })
         lkPartInput = UiStyle.input(this, "partition to extract")
         card.addView(lkPartInput)
@@ -687,16 +807,26 @@ class MainActivity : Activity() {
         card.addView(UiStyle.body(this, "adb over OTG. Works in Android and TWRP. Turn on USB debugging and tap Allow on the device. Output goes to the log."))
         adbInput = UiStyle.input(this, "adb args or shell command")
         card.addView(adbInput)
-        card.addView(UiStyle.actionButton(this, "Run adb command") { runAdbInput() })
-        card.addView(UiStyle.actionButton(this, "Run as shell command") { runAdbShell() })
+        // 2.0.18: refs kept so the buttons can pulse while their
+        // command runs (see pulseButton).
+        adbRunBtn = UiStyle.actionButton(this, "Run adb command") { runAdbInput() }
+        card.addView(adbRunBtn)
+        adbShellBtn = UiStyle.actionButton(this, "Run as shell command") { runAdbShell() }
+        card.addView(adbShellBtn)
         val adbPresetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         adbPresetRow.addView(UiStyle.rowButton(this, "Devices") { adbRun(listOf("devices"), "Devices") })
-        adbPresetRow.addView(UiStyle.rowButton(this, "Reboot") { adbRun(listOf("reboot"), "Reboot") })
+        // 2.0.18: the reboot menu is confirm-gated (every target
+        // asks first) and gains Sideload + EDL.
+        adbPresetRow.addView(UiStyle.rowButton(this, "Reboot") { adbRebootConfirm("system", listOf("reboot")) })
         card.addView(adbPresetRow)
         val adbPresetRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        adbPresetRow2.addView(UiStyle.rowButton(this, "Reboot bootloader") { adbRun(listOf("reboot", "bootloader"), "Reboot bootloader") })
-        adbPresetRow2.addView(UiStyle.rowButton(this, "Reboot recovery") { adbRun(listOf("reboot", "recovery"), "Reboot recovery") })
+        adbPresetRow2.addView(UiStyle.rowButton(this, "Reboot bootloader") { adbRebootConfirm("bootloader", listOf("reboot", "bootloader")) })
+        adbPresetRow2.addView(UiStyle.rowButton(this, "Reboot recovery") { adbRebootConfirm("recovery", listOf("reboot", "recovery")) })
         card.addView(adbPresetRow2)
+        val adbPresetRow3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        adbPresetRow3.addView(UiStyle.rowButton(this, "Reboot sideload") { adbRebootConfirm("sideload", listOf("reboot", "sideload")) })
+        adbPresetRow3.addView(UiStyle.rowButton(this, "Reboot EDL") { adbRebootConfirm("EDL", listOf("reboot", "edl")) })
+        card.addView(adbPresetRow3)
         adbStatusText = UiStyle.ledStatus(this, "No adb command run yet.")
         card.addView(adbStatusText)
         card.addView(UiStyle.ghostButton(this, "Show log") { revealLog() })
@@ -709,6 +839,118 @@ class MainActivity : Activity() {
             adbStatusText.text = "adb server killed."
             adbStatusText.setLed(UiStyle.Status.INFO)
         })
+
+        // 2.0.18: ADB toolbox (Bugjaeger/LADB-style extras). Every
+        // control runs through the same Adb engine as the puller,
+        // logs verbatim to the shared log, and pulses while its
+        // operation runs (Animations setting gates all of it).
+        section(adbRoot, "Logcat")
+        card.addView(UiStyle.body(this, "Streams the device log into the log (More tab). Buffer is cleared on start."))
+        logcatFilterInput = UiStyle.input(this, "Logcat filter (optional)")
+        card.addView(logcatFilterInput)
+        val logcatRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        logcatStartBtn = UiStyle.rowActionButton(this, "Start logcat") { startLogcat() }
+        logcatRow.addView(logcatStartBtn)
+        logcatRow.addView(UiStyle.rowDangerButton(this, "Stop") { stopLogcat() })
+        card.addView(logcatRow)
+        val logcatRecRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        logcatRecDot = recDot()
+        logcatRecRow.addView(logcatRecDot)
+        val logcatRecLabel = UiStyle.body(this, "REC")
+        logcatRecLabel.setPadding(0, 0, 0, 0)
+        logcatRecRow.addView(logcatRecLabel)
+        logcatStatusText = UiStyle.ledStatus(this, "Logcat off.")
+        logcatStatusText.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        logcatRecRow.addView(logcatStatusText)
+        card.addView(logcatRecRow)
+
+        section(adbRoot, "Screenshot + record")
+        screenshotBtn = UiStyle.actionButton(this, "Screenshot") { takeScreenshot() }
+        card.addView(screenshotBtn)
+        val recordRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        recordStartBtn = UiStyle.rowActionButton(this, "Start record") { startRecord() }
+        recordRow.addView(recordStartBtn)
+        recordRow.addView(UiStyle.rowDangerButton(this, "Stop") { stopRecord() })
+        card.addView(recordRow)
+        val recordRecRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        recordRecDot = recDot()
+        recordRecRow.addView(recordRecDot)
+        val recordRecLabel = UiStyle.body(this, "REC")
+        recordRecLabel.setPadding(0, 0, 0, 0)
+        recordRecRow.addView(recordRecLabel)
+        recordStatusText = UiStyle.ledStatus(this, "Not recording.")
+        recordStatusText.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        recordRecRow.addView(recordStatusText)
+        card.addView(recordRecRow)
+        card.addView(UiStyle.body(this, "Screen record stops by itself at 180s. Shots and recordings land in Download/MotoFlasher/."))
+
+        section(adbRoot, "Install + sideload")
+        installBtn = UiStyle.actionButton(this, "Install APK") { pickFile(REQ_ADB_INSTALL) }
+        card.addView(installBtn)
+        sideloadBtn = UiStyle.actionButton(this, "Sideload ZIP") { pickFile(REQ_ADB_SIDELOAD) }
+        card.addView(sideloadBtn)
+
+        section(adbRoot, "Files")
+        pushBtn = UiStyle.actionButton(this, "Push file") { pickFile(REQ_ADB_PUSH) }
+        card.addView(pushBtn)
+        card.addView(UiStyle.body(this, "Push sends the picked file to /sdcard/Download/ on the device."))
+        adbPullPathInput = UiStyle.input(this, "path on device", "/sdcard/Download/")
+        card.addView(adbPullPathInput)
+        pullBtn = UiStyle.actionButton(this, "Pull file") { pullFile() }
+        card.addView(pullBtn)
+        card.addView(UiStyle.body(this, "Pull lands in Download/MotoFlasher/pulls/."))
+
+        section(adbRoot, "Device")
+        deviceInfoBtn = UiStyle.actionButton(this, "Device info") { deviceInfo() }
+        card.addView(deviceInfoBtn)
+        adbInfoText = UiStyle.ledStatus(this, "No device info read yet.")
+        card.addView(adbInfoText)
+        appListBtn = UiStyle.actionButton(this, "App list") { appList() }
+        card.addView(appListBtn)
+        adbPkgInput = UiStyle.input(this, "package name, e.g. com.example.app")
+        card.addView(adbPkgInput)
+        val appActionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        uninstallBtn = UiStyle.rowDangerButton(this, "Uninstall") { appUninstall() }
+        appActionRow.addView(uninstallBtn)
+        clearBtn = UiStyle.rowButton(this, "Clear data") { appClear() }
+        appActionRow.addView(clearBtn)
+        card.addView(appActionRow)
+
+        section(adbRoot, "Wireless")
+        adbWirelessInput = UiStyle.input(this, "IP:port, e.g. 192.168.1.50:5555")
+        card.addView(adbWirelessInput)
+        val wirelessRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        connectBtn = UiStyle.rowActionButton(this, "Connect") { wirelessConnect() }
+        wirelessRow.addView(connectBtn)
+        disconnectBtn = UiStyle.rowButton(this, "Disconnect") { wirelessDisconnect() }
+        wirelessRow.addView(disconnectBtn)
+        card.addView(wirelessRow)
+
+        section(adbRoot, "Remote keys")
+        val keyRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        homeKeyBtn = UiStyle.gridButton(this, "Home") { remoteKey(3, "Home", homeKeyBtn) }
+        keyRow1.addView(homeKeyBtn)
+        backKeyBtn = UiStyle.gridButton(this, "Back") { remoteKey(4, "Back", backKeyBtn) }
+        keyRow1.addView(backKeyBtn)
+        powerKeyBtn = UiStyle.gridButton(this, "Power") { remoteKey(26, "Power", powerKeyBtn) }
+        keyRow1.addView(powerKeyBtn)
+        card.addView(keyRow1)
+        val keyRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        volUpBtn = UiStyle.gridButton(this, "Vol+") { remoteKey(24, "Vol+", volUpBtn) }
+        keyRow2.addView(volUpBtn)
+        volDownBtn = UiStyle.gridButton(this, "Vol-") { remoteKey(25, "Vol-", volDownBtn) }
+        keyRow2.addView(volDownBtn)
+        card.addView(keyRow2)
+        adbSendTextInput = UiStyle.input(this, "text to type on the device")
+        card.addView(adbSendTextInput)
+        sendTextBtn = UiStyle.actionButton(this, "Send text") { sendText() }
+        card.addView(sendTextBtn)
 
         section(moreRoot, "Raw fastboot")
         rawInput = UiStyle.input(this, "e.g. getvar product")
@@ -760,7 +1002,8 @@ class MainActivity : Activity() {
             typeface = android.graphics.Typeface.MONOSPACE
             // 2.0.14: size from Settings (S 11 / M 13 / L 15).
             textSize = logTextSizeSp(prefs.getString("log_text_size", "M") ?: "M")
-            setPadding(12, 12, 12, 12)
+            // 2.0.15: dp now (was raw 12px).
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         }
         // 2.0.12: the log scrolls on its own. LogScrollView claims the
         // drag gesture on finger-down (see the class below) so the outer
@@ -799,11 +1042,12 @@ class MainActivity : Activity() {
         val logRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         logRow.addView(UiStyle.rowButton(this, "Copy log") {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("moto-flasher-log", logBuf.toString()))
+            cm.setPrimaryClip(ClipData.newPlainText("moto-flasher-log", logBufFull.toString()))
             toast("Log copied")
         })
         logRow.addView(UiStyle.rowButton(this, "Clear log") {
             logBuf.setLength(0)
+            logBufFull.setLength(0)
             logLines = 0
             logText.text = ""
         })
@@ -822,6 +1066,11 @@ class MainActivity : Activity() {
         logRow2.addView(UiStyle.rowButton(this, "Save log") { saveLog() })
         card.addView(logRow2)
         logCard = card
+
+        // 2.0.15: Info card (Kyle, 2026-11-27) — read-only note on
+        // Magisk init_boot patching and vbmeta disabling.
+        section(extrasRoot, "Info")
+        card.addView(UiStyle.body(this, "Patching init_boot with Magisk? Use Magisk 26.2. Newer Magisk versions make an init_boot the bootloader rejects — you get code validation failure. Disabling vbmeta can also throw an offset error on Windows and in this app. It doesn't happen on Linux."))
 
         // 2.0.8: Extras tab — every command the Nevada LK answers,
         // pulled from the factory LK + the neon LK (identical tables).
@@ -847,6 +1096,25 @@ class MainActivity : Activity() {
                 i += 2
             }
         }
+        // 2.0.15: quick actions — friendly versions of common raw
+        // commands (same fastboot path; confirms on writes).
+        card.addView(UiStyle.sectionTitle(this, "Quick actions"))
+        extrasRows(listOf(
+            "Disable verity" to { extrasDisableVerity() },
+            "Battery" to { extrasBattery() },
+            "Set active A" to { extrasSetActive("a") },
+            "Set active B" to { extrasSetActive("b") },
+            "Unlock ability" to { fbCmd(listOf("flashing", "get_unlock_ability"), "flashing get_unlock_ability") },
+        ))
+        // 2.0.15: reboot menu (the 2.0.12 false-failure fix in
+        // Fastboot.run covers all of these).
+        card.addView(UiStyle.sectionTitle(this, "Reboot"))
+        extrasRows(listOf(
+            "Reboot" to { fbCmd(listOf("reboot"), "reboot") },
+            "Reboot bootloader" to { fbCmd(listOf("reboot", "bootloader"), "reboot bootloader") },
+            "Reboot recovery" to { fbCmd(listOf("reboot", "recovery"), "reboot recovery") },
+            "Reboot fastbootd" to { fbCmd(listOf("reboot", "fastboot"), "reboot fastboot") },
+        ))
         card.addView(UiStyle.sectionTitle(this, "Fastboot"))
         val fbEntries = mutableListOf<Pair<String, () -> Unit>>()
         for (cmd in LK_FASTBOOT_CMDS) {
@@ -876,18 +1144,20 @@ class MainActivity : Activity() {
         // 2.0.8: theme picker — persisted, applied on next launch.
         section(moreRoot, "Theme")
         card.addView(UiStyle.body(this, "Pick a look."))
-        val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val curTheme = prefs.getString("theme", "neon") ?: "neon"
-        for (name in UiStyle.THEMES) {
-            val label = name.replaceFirstChar { it.uppercase() }
-            val btn = if (name == curTheme) {
-                UiStyle.rowActionButton(this, label) { setTheme(name) }
-            } else {
-                UiStyle.rowGhostButton(this, label) { setTheme(name) }
+        // 2.0.15: eight themes now — two rows of four so the labels
+        // keep full width instead of squeezing into one row.
+        // 2.0.17: themeButton (10sp, single-line) — the old 15sp row
+        // buttons wrapped the labels mid-word ("BLOO DLIN E").
+        for (chunk in UiStyle.THEMES.chunked(4)) {
+            val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (name in chunk) {
+                val label = name.replaceFirstChar { it.uppercase() }
+                val btn = UiStyle.themeButton(this, label, name == curTheme) { setTheme(name) }
+                themeRow.addView(btn)
             }
-            themeRow.addView(btn)
+            card.addView(themeRow)
         }
-        card.addView(themeRow)
 
         // 2.0.14: Settings — persisted in SharedPreferences, applied
         // immediately where possible. Toggle state shows as a
@@ -918,6 +1188,13 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("animations", on).apply()
             applyAnimationsSetting()
             logLine("Animations ${if (on) "ON" else "OFF"}")
+        })
+        // 2.0.21: full-detail log (every tool line, Antumbra debug
+        // output via RUST_LOG=debug). Default ON.
+        card.addView(toggleRow("Verbose log", Penumbra.verboseLog) { on ->
+            Penumbra.verboseLog = on
+            prefs.edit().putBoolean("verbose_log", on).apply()
+            logLine("Verbose log ${if (on) "ON" else "OFF"}")
         })
         // Log text size: S / M / L, applied live to the log view.
         val sizeRow = LinearLayout(this).apply {
@@ -1025,7 +1302,9 @@ class MainActivity : Activity() {
      *  cp fallback) and log the path. The snapshot is taken on the
      *  UI thread, where logBuf is mutated. */
     private fun saveLog() {
-        val text = logBuf.toString()
+        // 2.0.21: save the COMPLETE log (logBufFull), not the trimmed
+        // on-screen window.
+        val text = logBufFull.toString()
         if (text.isBlank()) { toast("Log is empty"); return }
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
@@ -1073,6 +1352,7 @@ class MainActivity : Activity() {
                 .format(java.util.Date())
             val line = "[$ts] $s\n"
             logBuf.append(line)
+            logBufFull.append(line)
             logLines++
             if (logLines > 2000) {
                 // Long run (super = hundreds of lines): drop the oldest 500
@@ -1207,6 +1487,9 @@ class MainActivity : Activity() {
             settleCards(incoming)
         }
         refreshPulses()
+        // 2.0.18: REC pulses run only while the ADB tab is visible
+        // (the streams themselves keep going either way).
+        updateRecUi()
         // 2.0.8: switching back to the log tab re-scrolls to the bottom
         // when follow is on — lines logged while the tab was hidden
         // never scrolled (the view was GONE, bottom was 0).
@@ -1352,6 +1635,20 @@ class MainActivity : Activity() {
                 flashAllTick?.cancel()
                 flashAllTick = null
                 for (scroll in tabScrolls) settleCards(scroll)
+                // 2.0.18: button pulses + REC pulses settle too;
+                // the shutter overlay never lingers.
+                for ((v, a) in buttonPulses) { a.cancel(); v.alpha = 1f }
+                buttonPulses.clear()
+                logcatPulse?.cancel()
+                logcatPulse = null
+                recordPulse?.cancel()
+                recordPulse = null
+                if (::logcatRecDot.isInitialized) logcatRecDot.alpha = 1f
+                if (::recordRecDot.isInitialized) recordRecDot.alpha = 1f
+                if (::flashOverlay.isInitialized) {
+                    flashOverlay.animate().cancel()
+                    flashOverlay.alpha = 0f
+                }
                 // Strip stays visible, static — unless flash-all's
                 // determinate fill is the one showing.
                 if (opCount.get() > 0 && !flashAllRunning) progressStrip.showIndeterminate()
@@ -1362,6 +1659,8 @@ class MainActivity : Activity() {
                     startShimmer()
                 }
                 refreshPulses()
+                // 2.0.18: REC pulses resume for live streams.
+                updateRecUi()
             }
         }
     }
@@ -1569,6 +1868,12 @@ class MainActivity : Activity() {
                         if (isNotEmpty()) append(" · ")
                         append("Unlocked: ${info.second}")
                     }
+                    // 2.0.15: battery voltage from the Extras Battery
+                    // button, shown only once a real value was read.
+                    if (lastBatteryVoltage.isNotEmpty()) {
+                        if (isNotEmpty()) append(" · ")
+                        append("Battery: $lastBatteryVoltage")
+                    }
                 }
                 deviceText.text = if (detail.isEmpty()) "$serial — fastboot" else "$serial — fastboot\n$detail"
                 deviceText.setLed(UiStyle.Status.OK)
@@ -1611,6 +1916,7 @@ class MainActivity : Activity() {
                 singleImgName = displayName(uri)
                 toast("Picked: $singleImgName")
                 logLine("Picked single image: $singleImgName")
+                logPickedFileDetail("single image", uri)
                 val pending = pendingPartition
                 if (pending != null) {
                     pendingPartition = null
@@ -1627,6 +1933,7 @@ class MainActivity : Activity() {
                 twrpImgName = displayName(uri)
                 toast("Picked TWRP: $twrpImgName (target: $twrpTarget)")
                 logLine("Picked TWRP image: $twrpImgName (target: $twrpTarget)")
+                logPickedFileDetail("TWRP image", uri)
             }
             REQ_LK_FILE -> {
                 lkFileUri = uri
@@ -1634,6 +1941,7 @@ class MainActivity : Activity() {
                 lkExtracted = null
                 toast("Picked LK file: $lkFileName")
                 logLine("Picked LK file: $lkFileName")
+                logPickedFileDetail("LK file", uri)
                 analyzeLkFile()
             }
             REQ_BOOT_IMG -> {
@@ -1641,6 +1949,7 @@ class MainActivity : Activity() {
                 bootImgName = displayName(uri)
                 toast("Picked boot image: $bootImgName")
                 logLine("Picked boot image: $bootImgName")
+                logPickedFileDetail("boot image", uri)
                 // 2.0.8: Extras `boot` boots the picked image right away.
                 if (pendingExtrasBoot) {
                     pendingExtrasBoot = false
@@ -1652,8 +1961,47 @@ class MainActivity : Activity() {
                 customKeyName = displayName(uri)
                 toast("Picked custom key: $customKeyName")
                 logLine("Picked custom key: $customKeyName")
+                logPickedFileDetail("custom key", uri)
             }
             REQ_BOOT_INSPECT -> inspectBootImage(uri)
+            REQ_VAL_VERIFY -> verifyPickedImage(uri)
+            REQ_VBMETA_IMG -> {
+                logLine("Picked vbmeta image: ${displayName(uri)}")
+                logPickedFileDetail("vbmeta image", uri)
+                disableVerityFlash(uri)
+            }
+            // 2.0.18: ADB toolbox pickers — confirm (name + size)
+            // first, then the operation runs.
+            REQ_ADB_INSTALL -> {
+                val name = displayName(uri)
+                val size = fileSize(uri)
+                logLine("Picked APK to install: $name")
+                logPickedFileDetail("APK to install", uri)
+                confirm("Install $name?",
+                    "File: $name\nSize: ${size?.let { "$it bytes" } ?: "unknown"}\n\nCommand: adb install -r") {
+                    installApk(uri)
+                }
+            }
+            REQ_ADB_SIDELOAD -> {
+                val name = displayName(uri)
+                val size = fileSize(uri)
+                logLine("Picked ZIP to sideload: $name")
+                logPickedFileDetail("ZIP to sideload", uri)
+                confirm("Sideload ZIP?",
+                    "Sideload this ZIP? The phone must be in recovery sideload mode.\n\nFile: $name\nSize: ${size?.let { "$it bytes" } ?: "unknown"}") {
+                    sideloadZip(uri)
+                }
+            }
+            REQ_ADB_PUSH -> {
+                val name = displayName(uri)
+                val size = fileSize(uri)
+                logLine("Picked file to push: $name")
+                logPickedFileDetail("file to push", uri)
+                confirm("Push $name?",
+                    "File: $name\nSize: ${size?.let { "$it bytes" } ?: "unknown"}\n\nCommand: adb push to /sdcard/Download/") {
+                    pushFile(uri)
+                }
+            }
             REQ_FOLDER -> {
                 folderUri = uri
                 try {
@@ -1722,6 +2070,39 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    /** 2.0.19: standalone Val verify — run the verify_mtk_image.py port
+     *  (ValVerify) over every signed subimage in the picked file and log
+     *  the full result, same lines as a PC run. Read-only. */
+    private fun verifyPickedImage(uri: Uri) {
+        val name = displayName(uri)
+        logLine("Verify image: $name")
+        Thread {
+            val bytes = try {
+                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (e: Exception) {
+                logLine("ERROR reading $name: ${e.message}")
+                runOnUiThread { toast("Could not read $name — see log") }
+                return@Thread
+            }
+            if (bytes == null) {
+                logLine("ERROR reading $name: could not open the file")
+                runOnUiThread { toast("Could not open $name") }
+                return@Thread
+            }
+            if (bytes.size > 64 * 1024 * 1024) {
+                logLine("ERROR: $name is ${bytes.size} bytes — too big to verify in-app")
+                runOnUiThread { toast("File too big to verify in-app") }
+                return@Thread
+            }
+            logLine("+ verify_mtk_image $name")
+            val result = ValVerify.verify(bytes, all = true)
+            for (line in result.lines) logLine("VERIFY: $line")
+            runOnUiThread {
+                toast(if (result.valid) "Verify: $name VALID" else "Verify: $name INVALID — see log")
+            }
+        }.start()
+    }
+
     /** File size behind a SAF Uri, or null when the provider does
      *  not report one. */
     private fun fileSize(uri: Uri): Long? {
@@ -1732,6 +2113,34 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * 2.0.21: log a picked file in full — name, size, SHA-256 — on a
+     * background thread (the hash reads the whole file). The pick
+     * branches already log the name right away; this adds the detail
+     * line after, PC-style.
+     */
+    private fun logPickedFileDetail(kind: String, uri: Uri) {
+        val name = displayName(uri)
+        Thread {
+            try {
+                var size = 0L
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val buf = ByteArray(65536)
+                    var n: Int
+                    while (input.read(buf).also { n = it } > 0) {
+                        digest.update(buf, 0, n)
+                        size += n
+                    }
+                }
+                val sha = digest.digest().joinToString("") { "%02x".format(it) }
+                logLine("Picked $kind: $name ($size bytes, sha256=$sha)")
+            } catch (e: Exception) {
+                logLine("Picked $kind: $name (size/SHA read failed: ${e.message})")
+            }
+        }.start()
     }
 
     /** Copy a SAF Uri into our cache dir so the fastboot binary gets a real path. Returns the file + sha256. */
@@ -2086,6 +2495,73 @@ class MainActivity : Activity() {
         }
     }
 
+    /** 2.0.15: Extras `Disable verity` — pick a vbmeta image, then
+     *  flash it with verity + verification disabled. */
+    private fun extrasDisableVerity() {
+        logLine("Disable verity: pick the vbmeta image")
+        pickFile(REQ_VBMETA_IMG)
+    }
+
+    private fun disableVerityFlash(uri: Uri) {
+        val name = displayName(uri)
+        Thread {
+            val staged = stageFile(uri, name) ?: run {
+                runOnUiThread { toast("Could not copy the vbmeta image") }
+                return@Thread
+            }
+            val (file, sha) = staged
+            runOnUiThread {
+                confirm(
+                    "Flash vbmeta with verity and verification disabled?",
+                    "Command: fastboot --disable-verity --disable-verification flash vbmeta ${file.name}\n" +
+                        "Size: ${file.length()} bytes\nSHA-256: $sha\n\n" +
+                        "This turns off verified boot checks for vbmeta. The bootloader must be unlocked.",
+                ) {
+                    fbCmd(
+                        listOf("--disable-verity", "--disable-verification", "flash", "vbmeta", file.absolutePath),
+                        "disable verity",
+                    )
+                }
+            }
+        }.start()
+    }
+
+    /** 2.0.15: Extras set_active with a confirm naming the slot. */
+    private fun extrasSetActive(slot: String) {
+        confirm(
+            "Set active slot ${slot.uppercase()}?",
+            "Command: fastboot set_active $slot\n\nThe phone boots from slot ${slot.uppercase()} next.",
+        ) { fbCmd(listOf("set_active", slot), "set_active $slot") }
+    }
+
+    /** 2.0.15: Extras Battery — battery voltage + soc-ok getvars,
+     *  logged verbatim and shown in the Home device readout. The
+     *  voltage is cached so the watcher readout can show it too. */
+    private fun extrasBattery() {
+        if (!Fastboot.isInstalled(this)) { toast("fastboot binary not installed"); return }
+        opStarted()
+        Thread {
+            logLine("$ fastboot getvar battery-voltage")
+            val v = Fastboot.run(this, listOf("getvar", "battery-voltage")) { logLine(it) }
+            logLine("$ fastboot getvar battery-soc-ok")
+            val s = Fastboot.run(this, listOf("getvar", "battery-soc-ok")) { logLine(it) }
+            val voltage = Regex("battery-voltage:\\s*(\\S+)", RegexOption.IGNORE_CASE)
+                .find(v.output)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val socOk = Regex("battery-soc-ok:\\s*(\\S+)", RegexOption.IGNORE_CASE)
+                .find(s.output)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (voltage.isNotEmpty()) lastBatteryVoltage = voltage
+            runOnUiThread {
+                val lines = mutableListOf<String>()
+                if (voltage.isNotEmpty()) lines.add("Battery voltage: $voltage")
+                if (socOk.isNotEmpty()) lines.add("Battery OK: $socOk")
+                deviceText.text = if (lines.isEmpty()) "Battery: no answer from the bootloader" else lines.joinToString("\n")
+                deviceText.setLed(if (lines.isEmpty()) UiStyle.Status.FAIL else UiStyle.Status.OK)
+                toast(if (lines.isEmpty()) "Battery: no answer" else "Battery read")
+            }
+            opFinished(v.ok || s.ok)
+        }.start()
+    }
+
     /** 2.0.8: full ADB diagnosis — version, fresh server, USB visibility, devices. */
     private fun diagnoseAdb() {
         if (!Adb.isInstalled(this)) {
@@ -2225,8 +2701,10 @@ class MainActivity : Activity() {
     /** Step 3 of the Val flow: Capstone analysis, preset patch, CERT2 repack.
      *  The patched container is re-parsed with liblk before it becomes the
      *  flow file — if it does not parse, it is refused and nothing is set
-     *  up for flashing. The repack itself is NOT verified in-app
-     *  (verify_mtk_image.py is not ported); the log says so. */
+     *  up for flashing. 2.0.19: the temp signed image and the final
+     *  container are verified in-app (ValVerify, the verify_mtk_image.py
+     *  port) in PC-pipeline order; a failed verify is logged loudly and
+     *  the files are kept for Kyle to decide. */
     private fun runValPatch() {
         val image = lkImage ?: run { toast("Pull or pick an LK file first"); return }
         val container = valContainerBytes ?: run { toast("Analyze an LK file first"); return }
@@ -2311,6 +2789,12 @@ class MainActivity : Activity() {
                 val outFile = File(valDir, outName)
                 outFile.writeBytes(repack.output)
                 for (line in repack.certLog) logLine("CERT2: $line")
+                // 2.0.19: verify the temp signed image (verify_mtk_image.py
+                // port) — same order as the PC pipeline: sign, verify temp,
+                // rebuild container, verify final.
+                logLine("+ verify_mtk_image (temp signed image)")
+                val tempVerify = ValVerify.verify(repack.signedBlock)
+                for (line in tempVerify.lines) logLine("VERIFY: $line")
                 // 2.0.12: build-part-img block — one line per container
                 // image, the replaced region marked, then the write.
                 logLine("+ build-part-img (rebuild container)")
@@ -2320,6 +2804,10 @@ class MainActivity : Activity() {
                 }
                 logLine("VAL: wrote rebuilt image to ${outFile.absolutePath}")
                 logLine("VAL: Write complete: ${outFile.absolutePath}")
+                // 2.0.19: verify the final container's lk subimage.
+                logLine("+ verify_mtk_image (final image)")
+                val finalVerify = ValVerify.verify(repack.output, "lk")
+                for (line in finalVerify.lines) logLine("VERIFY: $line")
                 // Refuse to hand over a container liblk itself cannot parse.
                 val rechecked = try {
                     LibLk.parse(repack.output)
@@ -2331,8 +2819,16 @@ class MainActivity : Activity() {
                 val sha = Fastboot.sha256(outFile)
                 logLine("Patched container: ${outFile.absolutePath} (${outFile.length()} bytes, sha256=$sha)")
                 logLine("Partitions after patch: ${rechecked.partitions.map { it.name }.sorted()}")
-                logLine("NOTE: the repack is not verified in the app (verify_mtk_image.py is not ported). " +
-                    "The container re-parses and CERT2 was re-signed, but run the Python verifier on a PC first if you want the full check.")
+                // 2.0.19: verify outcome replaces the old "not verified"
+                // note. A failure is loud, but the files are kept either
+                // way — Kyle decides whether to flash.
+                if (tempVerify.valid && finalVerify.valid) {
+                    logLine("Verify: temp signed image VALID, final $outName VALID — CERT1/CERT2 signatures and hashes checked in-app.")
+                } else {
+                    logLine("ERROR: verify FAILED — temp signed image ${if (tempVerify.valid) "VALID" else "INVALID"}, " +
+                        "final $outName ${if (finalVerify.valid) "VALID" else "INVALID"}. Files are kept; check them on a PC before flashing.")
+                    runOnUiThread { toast("Verify FAILED — see log") }
+                }
                 // Publish the finished files to Downloads so Kyle can find
                 // them in the Files app. The flow file for flashing must
                 // point at the PUBLISHED lk.<preset>.img; if publishing
@@ -2459,20 +2955,29 @@ class MainActivity : Activity() {
     }
 
     /** Save the raw `lk` payload from the analyzed container to a file Kyle can find. */
-    /** Save one partition's raw bytes out of the analyzed container. */
+    /** Save one partition's raw bytes out of the analyzed container.
+     *  2.0.23: stages in cache, then publishes to
+     *  Download/MotoFlasher/lk/ — the old getExternalFilesDir(null)/lk
+     *  home was Android/data, unreachable from file managers. */
     private fun extractLkPartition(name: String, outName: String = "$name.bin") {
         if (name.isEmpty()) { toast("Type the partition name first"); return }
         val image = lkImage ?: run { toast("Analyze an LK file first"); return }
         val part = image.partitions.firstOrNull { it.name == name }
             ?: run { toast("No '$name' partition in this container"); return }
         Thread {
-            val outDir = File(getExternalFilesDir(null), "lk")
+            val outDir = File(cacheDir, "lk-extract")
             outDir.mkdirs()
             val out = File(outDir, outName)
             out.writeBytes(part.data)
             val sha = Fastboot.sha256(out)
-            logLine("$name extracted: ${out.absolutePath} (${out.length()} bytes, sha256=$sha)")
-            runOnUiThread { toast("$name saved: ${out.name}") }
+            val published = BromDownloads.publish(this, out, "lk", outName) { logLine(it) }
+            if (published != null) {
+                logLine("$name extracted: ${published.absolutePath} (${published.length()} bytes, sha256=$sha)")
+                runOnUiThread { toast("$name saved: ${published.name}") }
+            } else {
+                logLine("$name extracted but could not publish to Download/MotoFlasher/lk/ — private copy at ${out.absolutePath} (${out.length()} bytes, sha256=$sha)")
+                runOnUiThread { toast("$name extracted, but saving to Downloads failed — see log") }
+            }
         }.start()
     }
 
@@ -2551,7 +3056,7 @@ class MainActivity : Activity() {
      * summary. No device attached = adb's own "no devices" output, never
      * a fake success or an empty log passed off as working.
      */
-    private fun adbRun(args: List<String>, label: String) {
+    private fun adbRun(args: List<String>, label: String, btn: View? = null) {
         if (!Adb.isInstalled(this)) {
             val err = Adb.install(this)
             if (err != null) { toast(err); logLine(err); adbStatusText.text = err; adbStatusText.setLed(UiStyle.Status.FAIL); return }
@@ -2560,6 +3065,8 @@ class MainActivity : Activity() {
         adbStatusText.text = "Running: adb ${args.joinToString(" ")} …"
         adbStatusText.setLed(UiStyle.Status.WAIT)
         opStarted()
+        // 2.0.18: the tapped button pulses while its command runs.
+        pulseButton(btn)
         Thread {
             // 2.0.8: `devices` always runs against a FRESH server — a
             // stale daemon owns port 5037 and never sees the device.
@@ -2571,6 +3078,7 @@ class MainActivity : Activity() {
             }
             opFinished(r.exitCode == 0)
             runOnUiThread {
+                stopPulseButton(btn)
                 val out = r.output.trim()
                 adbStatusText.text = when {
                     out.contains("no devices/emulators found", ignoreCase = true) ->
@@ -2598,7 +3106,7 @@ class MainActivity : Activity() {
     private fun runAdbInput() {
         val parts = adbInput.text.toString().trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (parts.isEmpty()) { toast("Type adb args first, e.g. devices"); return }
-        adbRun(parts, parts.joinToString(" "))
+        adbRun(parts, parts.joinToString(" "), adbRunBtn)
     }
 
     /**
@@ -2609,7 +3117,545 @@ class MainActivity : Activity() {
     private fun runAdbShell() {
         val cmd = adbInput.text.toString().trim()
         if (cmd.isEmpty()) { toast("Type a shell command first, e.g. getprop ro.build.version.release"); return }
-        adbRun(listOf("shell", cmd), "adb shell $cmd")
+        adbRun(listOf("shell", cmd), "adb shell $cmd", adbShellBtn)
+    }
+
+    // ---------- 2.0.18: ADB toolbox ----------
+
+    /** Pulse a button's alpha while its operation runs (0.55..1,
+     *  ~800ms each way). Gated by the Animations setting; safe to
+     *  call from any thread. */
+    private fun pulseButton(v: View?) {
+        if (v == null) return
+        runOnUiThread {
+            stopPulseButton(v)
+            if (!UiStyle.animationsEnabled) return@runOnUiThread
+            buttonPulses[v] = ValueAnimator.ofFloat(0.55f, 1f).apply {
+                duration = 800
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+                addUpdateListener { v.alpha = it.animatedValue as Float }
+                start()
+            }
+        }
+    }
+
+    private fun stopPulseButton(v: View?) {
+        if (v == null) return
+        runOnUiThread {
+            buttonPulses.remove(v)?.cancel()
+            v.alpha = 1f
+        }
+    }
+
+    /** Small red REC dot for the logcat / record cards. */
+    private fun recDot(): View = View(this).apply {
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(UiStyle.RED)
+        }
+        layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply { rightMargin = dp(8) }
+        visibility = View.INVISIBLE
+    }
+
+    /** Sync both REC dots + status lines with the live stream
+     *  state. Pulses run only while the ADB tab is visible and
+     *  animations are on; the streams themselves keep running
+     *  either way. UI thread only (callers post). */
+    private fun updateRecUi() {
+        logcatPulse?.cancel()
+        logcatPulse = null
+        if (::logcatRecDot.isInitialized) {
+            val on = logcatProc != null
+            logcatRecDot.visibility = if (on) View.VISIBLE else View.INVISIBLE
+            logcatRecDot.alpha = 1f
+            if (on && UiStyle.animationsEnabled && currentTab == TAB_ADB) {
+                logcatPulse = ValueAnimator.ofFloat(0.25f, 1f).apply {
+                    duration = 700
+                    repeatMode = ValueAnimator.REVERSE
+                    repeatCount = ValueAnimator.INFINITE
+                    addUpdateListener { logcatRecDot.alpha = it.animatedValue as Float }
+                    start()
+                }
+            }
+            logcatStatusText.text = if (on) "Logcat streaming…" else "Logcat off."
+            logcatStatusText.setLed(if (on) UiStyle.Status.WAIT else UiStyle.Status.INFO)
+        }
+        recordPulse?.cancel()
+        recordPulse = null
+        if (::recordRecDot.isInitialized) {
+            val on = recordProc != null
+            recordRecDot.visibility = if (on) View.VISIBLE else View.INVISIBLE
+            recordRecDot.alpha = 1f
+            if (on && UiStyle.animationsEnabled && currentTab == TAB_ADB) {
+                recordPulse = ValueAnimator.ofFloat(0.25f, 1f).apply {
+                    duration = 700
+                    repeatMode = ValueAnimator.REVERSE
+                    repeatCount = ValueAnimator.INFINITE
+                    addUpdateListener { recordRecDot.alpha = it.animatedValue as Float }
+                    start()
+                }
+            }
+            recordStatusText.text = if (on) "Recording… (180s max)" else "Not recording."
+            recordStatusText.setLed(if (on) UiStyle.Status.WAIT else UiStyle.Status.INFO)
+        }
+    }
+
+    /** Camera-shutter white flash on screenshot capture. */
+    private fun shutterFlash() {
+        if (!UiStyle.animationsEnabled) return
+        runOnUiThread {
+            flashOverlay.animate().cancel()
+            flashOverlay.alpha = 1f
+            flashOverlay.animate().alpha(0f).setDuration(300).start()
+        }
+    }
+
+    /** Log callback for transfers: log verbatim, and when adb
+     *  reports a percent, drive the progress strip determinate. */
+    private fun percentLine(): (String) -> Unit = { line ->
+        logLine(line)
+        val m = Regex("""(\d{1,3})%""").find(line)
+        val pct = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (pct != null) runOnUiThread { progressStrip.showDeterminate(pct / 100f) }
+    }
+
+    /** 2.0.18: confirm-gated adb reboot (the ADB tab reboot menu). */
+    private fun adbRebootConfirm(target: String, args: List<String>) {
+        confirm("Reboot the phone to $target?", "Command: adb ${args.joinToString(" ")}") {
+            adbRun(args, "Reboot $target")
+        }
+    }
+
+    /** Start the logcat stream: clear the device buffer first,
+     *  then stream into the shared log (LOGCAT: prefix). Lines are
+     *  queued by the reader thread and drained on the UI thread
+     *  every 250ms (filter applied there), so a chatty device can
+     *  never flood the UI; the main log caps retained lines. */
+    private fun startLogcat() {
+        if (logcatProc != null) { toast("Logcat already running"); return }
+        if (!Adb.isInstalled(this)) {
+            val err = Adb.install(this)
+            if (err != null) { toast(err); logLine(err); return }
+        }
+        logLine("$ adb logcat (buffer cleared, then streaming)")
+        logcatStatusText.text = "Starting logcat…"
+        logcatStatusText.setLed(UiStyle.Status.WAIT)
+        pulseButton(logcatStartBtn)
+        Thread {
+            Adb.run(this, listOf("logcat", "-c")) { logLine(it) }
+            val proc = Adb.startStream(this, listOf("logcat"), { line ->
+                logcatQueue.add(line)
+            }, { code ->
+                runOnUiThread {
+                    if (logcatProc != null) {
+                        logcatProc = null
+                        logcatHandler.removeCallbacks(logcatDrain)
+                        drainLogcatNow()
+                        stopPulseButton(logcatStartBtn)
+                        updateRecUi()
+                        logLine("Logcat stream ended (exit $code)")
+                    }
+                }
+            })
+            runOnUiThread {
+                if (proc == null) {
+                    stopPulseButton(logcatStartBtn)
+                    logcatStatusText.text = "Logcat failed to start — see log."
+                    logcatStatusText.setLed(UiStyle.Status.FAIL)
+                } else {
+                    logcatProc = proc
+                    updateRecUi()
+                    logcatHandler.post(logcatDrain)
+                }
+            }
+        }.start()
+    }
+
+    private fun stopLogcat() {
+        val proc = logcatProc ?: run { toast("Logcat is not running"); return }
+        logcatProc = null
+        logcatHandler.removeCallbacks(logcatDrain)
+        proc.destroyForcibly()
+        drainLogcatNow()
+        stopPulseButton(logcatStartBtn)
+        updateRecUi()
+        logLine("Logcat stopped")
+    }
+
+    /** Move queued logcat lines into the main log (UI thread).
+     *  Filter is the logcat card's box, read live; the pending
+     *  queue is capped so a burst can't grow without bound. */
+    private fun drainLogcatNow() {
+        while (logcatQueue.size > 2000) logcatQueue.poll()
+        val filter = if (::logcatFilterInput.isInitialized) {
+            logcatFilterInput.text.toString().trim()
+        } else {
+            ""
+        }
+        var added = 0
+        var n = 0
+        while (n < 200) {
+            val line = logcatQueue.poll() ?: break
+            if (filter.isEmpty() || line.contains(filter, ignoreCase = true)) {
+                logLine("LOGCAT: $line")
+                added++
+            }
+            n++
+        }
+        // Subtle "new lines" shimmer on the log view while it is
+        // on screen (the shared log is one append-only TextView,
+        // so per-line fades aren't a thing — this is the honest
+        // approximation, gated like everything else).
+        if (added > 0 && UiStyle.animationsEnabled && currentTab == TAB_MORE) {
+            logText.animate().cancel()
+            logText.alpha = 0.92f
+            logText.animate().alpha(1f).setDuration(150).start()
+        }
+    }
+
+    /** Screenshot: screencap on the device, pull, publish to
+     *  Download/MotoFlasher/screenshots/, clean up on-device. */
+    private fun takeScreenshot() {
+        if (!Adb.isInstalled(this)) {
+            val err = Adb.install(this)
+            if (err != null) { toast(err); logLine(err); return }
+        }
+        shutterFlash()
+        logLine("$ adb shell screencap -p /sdcard/motoflasher-shot.png")
+        opStarted()
+        pulseButton(screenshotBtn)
+        Thread {
+            val remote = "/sdcard/motoflasher-shot.png"
+            val cap = Adb.run(this, listOf("shell", "screencap", "-p", remote)) { logLine(it) }
+            var ok = cap.ok
+            if (ok) {
+                val local = File(cacheDir, "motoflasher-shot.png")
+                val pull = Adb.run(this, listOf("pull", remote, local.absolutePath)) { logLine(it) }
+                ok = pull.ok && local.exists() && local.length() > 0
+                if (ok) {
+                    val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                        .format(java.util.Date())
+                    val published = BromDownloads.publish(this, local, "screenshots", "shot-$stamp.png") { logLine(it) }
+                    ok = published != null
+                    if (published != null) {
+                        logLine("Screenshot saved: ${published.absolutePath} (${published.length()} bytes)")
+                    }
+                } else {
+                    logLine("FAILED: could not pull the screenshot off the device")
+                }
+            } else {
+                logLine("FAILED: screencap did not run (is a device connected?)")
+            }
+            Adb.run(this, listOf("shell", "rm", "-f", remote)) { logLine(it) }
+            runOnUiThread {
+                stopPulseButton(screenshotBtn)
+                toast(if (ok) "Screenshot saved" else "Screenshot failed — see log")
+            }
+            opFinished(ok)
+        }.start()
+    }
+
+    /** Start screenrecord on the device (180s cap, noted in the
+     *  UI). The stream process is kept so Stop can kill it; when
+     *  it ends on its own (cap reached / device gone) the file is
+     *  pulled automatically. */
+    private fun startRecord() {
+        if (recordProc != null) { toast("Already recording"); return }
+        if (!Adb.isInstalled(this)) {
+            val err = Adb.install(this)
+            if (err != null) { toast(err); logLine(err); return }
+        }
+        logLine("$ adb shell screenrecord /sdcard/motoflasher-rec.mp4 (180s max)")
+        recordStatusText.text = "Starting record…"
+        recordStatusText.setLed(UiStyle.Status.WAIT)
+        pulseButton(recordStartBtn)
+        Thread {
+            val proc = Adb.startStream(this, listOf("shell", "screenrecord", "/sdcard/motoflasher-rec.mp4"), { logLine(it) }, { code ->
+                runOnUiThread {
+                    if (recordProc != null) {
+                        recordProc = null
+                        stopPulseButton(recordStartBtn)
+                        updateRecUi()
+                        logLine("Screen record ended (exit $code) — pulling the file")
+                        finishRecordPull()
+                    }
+                }
+            })
+            runOnUiThread {
+                if (proc == null) {
+                    stopPulseButton(recordStartBtn)
+                    recordStatusText.text = "Record failed to start — see log."
+                    recordStatusText.setLed(UiStyle.Status.FAIL)
+                } else {
+                    recordProc = proc
+                    updateRecUi()
+                }
+            }
+        }.start()
+    }
+
+    private fun stopRecord() {
+        val proc = recordProc ?: run { toast("Not recording"); return }
+        recordProc = null
+        proc.destroyForcibly()
+        stopPulseButton(recordStartBtn)
+        updateRecUi()
+        logLine("Screen record stopped — pulling the file")
+        finishRecordPull()
+    }
+
+    /** Pull the finished recording home and publish it. Waits a
+     *  beat first so screenrecord can finalize the mp4. */
+    private fun finishRecordPull() {
+        opStarted()
+        pulseButton(recordStartBtn)
+        Thread {
+            Thread.sleep(1000)
+            val remote = "/sdcard/motoflasher-rec.mp4"
+            val local = File(cacheDir, "motoflasher-rec.mp4")
+            val pull = Adb.run(this, listOf("pull", remote, local.absolutePath)) { logLine(it) }
+            var ok = pull.ok && local.exists() && local.length() > 0
+            if (ok) {
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                    .format(java.util.Date())
+                val published = BromDownloads.publish(this, local, "recordings", "rec-$stamp.mp4") { logLine(it) }
+                ok = published != null
+                if (published != null) {
+                    logLine("Recording saved: ${published.absolutePath} (${published.length()} bytes)")
+                }
+            } else {
+                logLine("FAILED: could not pull the recording off the device")
+            }
+            Adb.run(this, listOf("shell", "rm", "-f", remote)) { logLine(it) }
+            runOnUiThread {
+                stopPulseButton(recordStartBtn)
+                toast(if (ok) "Recording saved" else "Recording pull failed — see log")
+            }
+            opFinished(ok)
+        }.start()
+    }
+
+    /** Install a picked APK (`adb install -r`, confirm already shown). */
+    private fun installApk(uri: Uri) {
+        val name = displayName(uri)
+        opStarted()
+        pulseButton(installBtn)
+        Thread {
+            val staged = stageFile(uri, name) ?: run {
+                runOnUiThread { stopPulseButton(installBtn); toast("Could not copy the APK file") }
+                opFinished(false)
+                return@Thread
+            }
+            val (file, sha) = staged
+            logLine("Install $name (${file.length()} bytes sha256=$sha)")
+            val r = Adb.run(this, listOf("install", "-r", file.absolutePath), percentLine())
+            val ok = r.ok && r.output.contains("Success", ignoreCase = true)
+            logLine("Install ${if (ok) "OK" else "FAILED"}: $name (exit ${r.exitCode})")
+            runOnUiThread {
+                stopPulseButton(installBtn)
+                adbStatusText.text = if (ok) "Installed $name." else "Install failed: $name — see log."
+                adbStatusText.setLed(if (ok) UiStyle.Status.OK else UiStyle.Status.FAIL)
+                toast(if (ok) "Installed $name" else "Install failed — see log")
+            }
+            opFinished(ok)
+        }.start()
+    }
+
+    /** Sideload a picked ZIP (`adb sideload`, confirm already shown). */
+    private fun sideloadZip(uri: Uri) {
+        val name = displayName(uri)
+        opStarted()
+        pulseButton(sideloadBtn)
+        Thread {
+            val staged = stageFile(uri, name) ?: run {
+                runOnUiThread { stopPulseButton(sideloadBtn); toast("Could not copy the ZIP file") }
+                opFinished(false)
+                return@Thread
+            }
+            val (file, sha) = staged
+            logLine("Sideload $name (${file.length()} bytes sha256=$sha)")
+            val r = Adb.run(this, listOf("sideload", file.absolutePath), percentLine())
+            val ok = r.ok
+            logLine("Sideload ${if (ok) "OK" else "FAILED"}: $name (exit ${r.exitCode})")
+            runOnUiThread {
+                stopPulseButton(sideloadBtn)
+                adbStatusText.text = if (ok) "Sideloaded $name." else "Sideload failed: $name — see log."
+                adbStatusText.setLed(if (ok) UiStyle.Status.OK else UiStyle.Status.FAIL)
+                toast(if (ok) "Sideloaded $name" else "Sideload failed — see log")
+            }
+            opFinished(ok)
+        }.start()
+    }
+
+    /** Push a picked file to /sdcard/Download/ on the device. */
+    private fun pushFile(uri: Uri) {
+        val name = displayName(uri)
+        opStarted()
+        pulseButton(pushBtn)
+        Thread {
+            val staged = stageFile(uri, name) ?: run {
+                runOnUiThread { stopPulseButton(pushBtn); toast("Could not copy the file") }
+                opFinished(false)
+                return@Thread
+            }
+            val (file, sha) = staged
+            logLine("Push $name (${file.length()} bytes sha256=$sha) to /sdcard/Download/")
+            val r = Adb.run(this, listOf("push", file.absolutePath, "/sdcard/Download/"), percentLine())
+            val ok = r.ok
+            logLine("Push ${if (ok) "OK" else "FAILED"}: $name (exit ${r.exitCode})")
+            runOnUiThread {
+                stopPulseButton(pushBtn)
+                toast(if (ok) "Pushed $name" else "Push failed — see log")
+            }
+            opFinished(ok)
+        }.start()
+    }
+
+    /** Pull a device path home and publish it to
+     *  Download/MotoFlasher/pulls/ (a pulled folder is zipped). */
+    private fun pullFile() {
+        val path = adbPullPathInput.text.toString().trim().ifEmpty { "/sdcard/Download/" }
+        if (!Adb.isInstalled(this)) {
+            val err = Adb.install(this)
+            if (err != null) { toast(err); logLine(err); return }
+        }
+        logLine("$ adb pull $path")
+        opStarted()
+        pulseButton(pullBtn)
+        Thread {
+            val tmpDir = File(cacheDir, "adb-pull").apply { deleteRecursively(); mkdirs() }
+            val r = Adb.run(this, listOf("pull", path, tmpDir.absolutePath)) { logLine(it) }
+            val kids = tmpDir.listFiles()?.toList().orEmpty()
+            var ok = r.ok && kids.isNotEmpty()
+            if (ok) {
+                for (k in kids) {
+                    if (k.isFile) {
+                        if (BromDownloads.publish(this, k, "pulls", k.name) { logLine(it) } == null) ok = false
+                    } else {
+                        val zip = File(cacheDir, "${k.name}.zip")
+                        zipDir(k, zip)
+                        if (BromDownloads.publish(this, zip, "pulls", zip.name) { logLine(it) } == null) ok = false
+                    }
+                }
+            }
+            if (ok) logLine("Pulled $path to Download/MotoFlasher/pulls/ (${kids.size} item(s))")
+            else logLine("FAILED: pull of $path produced nothing (exit ${r.exitCode})")
+            runOnUiThread {
+                stopPulseButton(pullBtn)
+                toast(if (ok) "Pulled to Download/MotoFlasher/pulls/" else "Pull failed — see log")
+            }
+            opFinished(ok)
+        }.start()
+    }
+
+    /** Device info: the five props + battery, read verbatim and
+     *  shown in the readout. Missing values say "(not reported)" —
+     *  never a made-up value. */
+    private fun deviceInfo() {
+        if (!Adb.isInstalled(this)) {
+            val err = Adb.install(this)
+            if (err != null) { toast(err); logLine(err); return }
+        }
+        opStarted()
+        pulseButton(deviceInfoBtn)
+        Thread {
+            val props = Adb.run(this, listOf("shell", "getprop")) { logLine(it) }
+            val batt = Adb.run(this, listOf("shell", "dumpsys", "battery")) { logLine(it) }
+            fun prop(name: String): String =
+                Regex("""\[${Regex.escape(name)}\]: \[(.*)\]""").find(props.output)
+                    ?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val level = Regex("""level: (\d+)""").find(batt.output)?.groupValues?.getOrNull(1).orEmpty()
+            val statusCode = Regex("""status: (\d+)""").find(batt.output)?.groupValues?.getOrNull(1).orEmpty()
+            val status = when (statusCode) {
+                "2" -> "charging"
+                "3" -> "discharging"
+                "4" -> "not charging"
+                "5" -> "full"
+                else -> statusCode
+            }
+            fun shown(v: String): String = v.ifEmpty { "(not reported)" }
+            val lines = listOf(
+                "Model: ${shown(prop("ro.product.model"))}",
+                "Maker: ${shown(prop("ro.product.manufacturer"))}",
+                "Android: ${shown(prop("ro.build.version.release"))}",
+                "Fingerprint: ${shown(prop("ro.build.fingerprint"))}",
+                "Serial: ${shown(prop("ro.serialno"))}",
+                "Battery: ${if (level.isEmpty()) "(not reported)" else "$level% ($status)"}",
+            )
+            runOnUiThread {
+                stopPulseButton(deviceInfoBtn)
+                adbInfoText.text = lines.joinToString("\n")
+                adbInfoText.setLed(if (props.ok) UiStyle.Status.OK else UiStyle.Status.FAIL)
+                // Values fade in when they land (real data only).
+                if (UiStyle.animationsEnabled) {
+                    adbInfoText.alpha = 0f
+                    adbInfoText.animate().alpha(1f).setDuration(350).start()
+                }
+            }
+            opFinished(props.ok)
+        }.start()
+    }
+
+    /** App list: every package to the log, count in the status line. */
+    private fun appList() {
+        opStarted()
+        pulseButton(appListBtn)
+        Thread {
+            val r = Adb.run(this, listOf("shell", "pm", "list", "packages")) { logLine(it) }
+            val count = r.output.lines().count { it.trim().startsWith("package:") }
+            logLine("App list: $count packages")
+            runOnUiThread {
+                stopPulseButton(appListBtn)
+                adbStatusText.text = "App list: $count packages (full list in the log)."
+                adbStatusText.setLed(if (r.ok) UiStyle.Status.OK else UiStyle.Status.FAIL)
+            }
+            opFinished(r.ok)
+        }.start()
+    }
+
+    private fun appUninstall() {
+        val pkg = adbPkgInput.text.toString().trim()
+        if (pkg.isEmpty()) { toast("Type a package name first"); return }
+        confirm("Uninstall $pkg?", "Command: adb shell pm uninstall $pkg\n\nRemoves the app from the phone.") {
+            adbRun(listOf("shell", "pm", "uninstall", pkg), "pm uninstall $pkg", uninstallBtn)
+        }
+    }
+
+    private fun appClear() {
+        val pkg = adbPkgInput.text.toString().trim()
+        if (pkg.isEmpty()) { toast("Type a package name first"); return }
+        confirm("Clear data for $pkg?", "Command: adb shell pm clear $pkg\n\nWipes the app's data on the phone.") {
+            adbRun(listOf("shell", "pm", "clear", pkg), "pm clear $pkg", clearBtn)
+        }
+    }
+
+    private fun wirelessConnect() {
+        val target = adbWirelessInput.text.toString().trim()
+        val m = Regex("""^([A-Za-z0-9.\-]+):(\d{1,5})$""").find(target)
+        val port = m?.groupValues?.getOrNull(2)?.toIntOrNull()
+        if (m == null || port == null || port !in 1..65535) {
+            toast("Type an IP:port first, e.g. 192.168.1.50:5555")
+            logLine("Wireless connect: bad target '$target' (want host:port)")
+            return
+        }
+        adbRun(listOf("connect", target), "connect $target", connectBtn)
+    }
+
+    private fun wirelessDisconnect() {
+        adbRun(listOf("disconnect"), "disconnect", disconnectBtn)
+    }
+
+    private fun remoteKey(code: Int, label: String, btn: View) {
+        adbRun(listOf("shell", "input", "keyevent", code.toString()), "key $label", btn)
+    }
+
+    private fun sendText() {
+        val raw = adbSendTextInput.text.toString()
+        if (raw.isBlank()) { toast("Type text to send first"); return }
+        // `input text` wants spaces as %s.
+        val escaped = raw.replace(" ", "%s")
+        adbRun(listOf("shell", "input", "text", escaped), "send text", sendTextBtn)
     }
 
     /**
@@ -2633,7 +3679,9 @@ class MainActivity : Activity() {
         Thread {
             val localFile = pullPartitionBlocking(part)
             if (localFile == null) {
-                logLine("FAILED: could not pull $part off the target (is it rooted? is USB debugging on?)")
+                // 2.0.22: name the real cause (no su / partition
+                // missing / dd denied) instead of the old generic line.
+                logLine("FAILED: could not pull $part off the target — ${lastPullError ?: "see the full output in the log above"}")
                 runOnUiThread { toast("Pull failed — see log") }
                 opFinished(false)
                 return@Thread
@@ -2652,32 +3700,125 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    /** 2.0.22: name the real cause of a failed target-shell step from
+     *  its own output, in plain words. Null when the output does not
+     *  match a known cause. */
+    private fun pullFailCause(output: String, part: String, tried: List<String>): String? {
+        val o = output.lowercase()
+        return when {
+            o.contains("su: inaccessible") || o.contains("su: not found") ||
+                o.contains("su: permission denied") && o.contains("inaccessible") ->
+                "target shell has no su — grant root to Shell in the target's root manager"
+            o.contains("no such file") ->
+                "partition $part not found on target (tried: ${tried.joinToString(", ")})"
+            o.contains("permission denied") ->
+                "su ran but dd was denied — check the root grant on the target"
+            else -> null
+        }
+    }
+
     /** 2.0.14: blocking pull core shared by the Puller and the
      *  auto-backup path — dd on the target (by-name, then
      *  bootdevice), adb pull home. Returns the local file, or null
      *  on any failure (every step logs verbatim). No toasts or op
-     *  counters here; the caller owns those. */
-    private fun pullPartitionBlocking(part: String): File? {
+     *  counters here; the caller owns those.
+     *  2.0.22: the target's by-name listing is read first and the
+     *  partition name is resolved against it — A/B phones have no
+     *  bare "lk", only lk_a/lk_b, so a blind dd of "lk" always
+     *  failed there. Resolution order for an LK pull: the exact
+     *  name asked for (the Val tab's flash-target buttons pass
+     *  lk / lk_a / lk_b explicitly) if it exists, else lk_a, then
+     *  lk_b, then lk. Any failure sets [lastPullError] to the
+     *  plain-words cause for the caller to log.
+     *  2.0.23: the pull lands in cache first, then publishes to
+     *  Download/MotoFlasher/<publishSubDir>/ via BromDownloads —
+     *  the old getExternalFilesDir(null)/pulls home was Android/data,
+     *  which file managers cannot reach. [publishSubDir] null skips
+     *  the publish (the auto-backup publishes to backups/ itself).
+     *  The returned file is the cache copy, for the Val flow and the
+     *  backup re-publish. */
+    private fun pullPartitionBlocking(part: String, publishSubDir: String? = "pulls"): File? {
+        lastPullError = null
         val remoteDir = "/sdcard/MotoFlasher"
         val remoteFile = "$remoteDir/$part.img"
-        val outDir = File(getExternalFilesDir(null), "pulls")
+        val outDir = File(cacheDir, "adb-pull-part")
         outDir.mkdirs()
         val localFile = File(outDir, "$part.img")
         Adb.run(this, listOf("shell", "mkdir", "-p", remoteDir)) { logLine(it) }
+
+        // 2.0.22: list the target's by-name dir (su) so the partition
+        // name is resolved against what actually exists.
+        var byNameDir = "/dev/block/by-name"
+        var listing = Adb.run(this, listOf("shell", "su", "-c", "ls $byNameDir")) { logLine(it) }
+        var names = listing.output.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (names.isEmpty() || listing.output.contains("No such file", ignoreCase = true)) {
+            logLine("by-name listing empty, trying bootdevice path")
+            byNameDir = "/dev/block/bootdevice/by-name"
+            listing = Adb.run(this, listOf("shell", "su", "-c", "ls $byNameDir")) { logLine(it) }
+            names = listing.output.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        }
+        logLine("target by-name ($byNameDir): ${names.size} partitions")
+        pullFailCause(listing.output, part, listOf(byNameDir))?.let { cause ->
+            // The listing step itself hit the cause (e.g. no su) —
+            // dd would fail the same way, so stop here with it named.
+            if (cause.startsWith("target shell has no su") || cause.startsWith("su ran")) {
+                lastPullError = cause
+                return null
+            }
+        }
+        val candidates = if (part in listOf("lk", "lk_a", "lk_b")) {
+            (listOf(part) + listOf("lk_a", "lk_b", "lk")).distinct()
+        } else {
+            listOf(part)
+        }
+        val resolved = candidates.firstOrNull { it in names }
+        if (resolved == null) {
+            logLine("partition $part not in the target listing (looked for: ${candidates.joinToString(", ")})")
+            logLine("target listing: ${names.sorted().joinToString(", ")}")
+            lastPullError = "partition $part not found on target (tried: ${candidates.joinToString(", ")})"
+            return null
+        }
+        if (resolved != part) logLine("resolved $part -> $resolved on target (A/B naming)")
+
         val dd = { blockDev: String ->
             Adb.run(
                 this,
                 listOf("shell", "su", "-c", "dd if=$blockDev of=$remoteFile bs=1M"),
             ) { logLine(it) }
         }
-        var r = dd("/dev/block/by-name/$part")
+        val tried = mutableListOf("$byNameDir/$resolved")
+        var r = dd(tried[0])
         if (!r.ok || r.output.contains("No such file", ignoreCase = true)) {
-            logLine("by-name path failed, trying bootdevice path")
-            r = dd("/dev/block/bootdevice/by-name/$part")
+            val otherDir = if (byNameDir == "/dev/block/by-name") {
+                "/dev/block/bootdevice/by-name"
+            } else {
+                "/dev/block/by-name"
+            }
+            logLine("dd failed on $byNameDir, trying $otherDir")
+            tried.add("$otherDir/$resolved")
+            r = dd(tried[1])
         }
-        if (!r.ok) return null
+        if (!r.ok) {
+            lastPullError = pullFailCause(r.output, resolved, tried)
+                ?: "dd failed on the target (exit ${r.exitCode}) — full output in the log above"
+            return null
+        }
         val pull = Adb.run(this, listOf("pull", remoteFile, localFile.absolutePath)) { logLine(it) }
-        if (!pull.ok || !localFile.exists() || localFile.length() == 0L) return null
+        if (!pull.ok || !localFile.exists() || localFile.length() == 0L) {
+            lastPullError = "adb pull of $remoteFile failed (exit ${pull.exitCode}) — full output in the log above"
+            return null
+        }
+        // 2.0.23: publish the finished file to public Downloads so a
+        // file manager can reach it (publish logs the final path +
+        // size; the caller logs size + SHA-256). A failed publish is
+        // logged loudly with the private copy's path, same as the
+        // BROM reads — the cache copy still feeds the Val flow.
+        if (publishSubDir != null) {
+            val published = BromDownloads.publish(this, localFile, publishSubDir, "$part.img") { logLine(it) }
+            if (published == null) {
+                logLine("Pull OK but could not publish $part.img to Download/MotoFlasher/$publishSubDir/ — private copy at ${localFile.absolutePath}")
+            }
+        }
         return localFile
     }
 
@@ -3107,8 +4248,10 @@ class MainActivity : Activity() {
                 return false
             }
         }
-        val pulled = pullPartitionBlocking(part) ?: run {
-            logLine("Backup failed: could not pull $part off the target")
+        // 2.0.23: no pulls/ publish here — the backup publishes to
+        // backups/ itself below.
+        val pulled = pullPartitionBlocking(part, null) ?: run {
+            logLine("Backup failed: could not pull $part off the target — ${lastPullError ?: "see the full output in the log above"}")
             return false
         }
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
@@ -3138,6 +4281,17 @@ class MainActivity : Activity() {
         if (::statusMark.isInitialized) statusMark.clear()
         UiStyle.stopLedPulse(statusText)
         UiStyle.stopLedPulse(deviceText)
+        // 2.0.18: kill the logcat / record streams and their pulses
+        // so no adb process outlives the screen.
+        logcatProc?.destroyForcibly()
+        logcatProc = null
+        recordProc?.destroyForcibly()
+        recordProc = null
+        logcatHandler.removeCallbacks(logcatDrain)
+        logcatPulse?.cancel()
+        recordPulse?.cancel()
+        for ((_, a) in buttonPulses) a.cancel()
+        buttonPulses.clear()
         releaseWake()
         super.onDestroy()
     }
