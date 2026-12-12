@@ -77,6 +77,17 @@ class BromUi(
         blankflashPlan?.entries?.firstOrNull { it.partition.equals(name, ignoreCase = true) }
     private var blankflashCheckboxes = mutableListOf<CheckBox>()
     private var blankflashGptCheckbox: CheckBox? = null
+    // 2.0.27: write method picks. Blankflash defaults to by name
+    // (a plan only exists once a scatter is loaded). Single writes
+    // (BROM write card + Write selected) share one pick, also
+    // by name by default. The log states the method on every run.
+    private var blankflashMethod: WriteMethod = WriteMethod.BY_NAME
+    private var singleWriteMethod: WriteMethod = WriteMethod.BY_NAME
+    private lateinit var blankflashByNameBox: CheckBox
+    private lateinit var blankflashByOffsetBox: CheckBox
+    private lateinit var singleByNameBox: CheckBox
+    private lateinit var singleByOffsetBox: CheckBox
+    private var settingMethodBoxes = false
     private var devicePartitions = listOf<GptPartition>()
     // 2.0.21: GPT loaded from a file (stock ROM pgpt). Kept here so
     // it can be adopted into a session created after the pick.
@@ -93,6 +104,10 @@ class BromUi(
     private var writeFileSha = ""
 
     private lateinit var connText: TextView
+    // 2.0.24: live connection state in the Connection card, next
+    // to the Connect button (was only in the log + the BROM
+    // device card below). Display only — no gates.
+    private lateinit var connStateText: TextView
     private lateinit var bromText: TextView
     private lateinit var gateText: TextView
     private lateinit var readText: TextView
@@ -119,6 +134,33 @@ class BromUi(
     private fun blog(s: String) {
         bromLogFile.append(s)
         log(s)
+    }
+
+    // 2.0.27: the two method boxes act as one pick — exactly one
+    // is always checked. The guard keeps the programmatic
+    // uncheck from re-entering the listeners.
+    private fun setBlankflashMethod(m: WriteMethod) {
+        blankflashMethod = m
+        if (settingMethodBoxes) return
+        settingMethodBoxes = true
+        blankflashByNameBox.isChecked = m == WriteMethod.BY_NAME
+        blankflashByOffsetBox.isChecked = m == WriteMethod.BY_OFFSET
+        settingMethodBoxes = false
+    }
+
+    private fun setSingleWriteMethod(m: WriteMethod) {
+        singleWriteMethod = m
+        if (settingMethodBoxes) return
+        settingMethodBoxes = true
+        singleByNameBox.isChecked = m == WriteMethod.BY_NAME
+        singleByOffsetBox.isChecked = m == WriteMethod.BY_OFFSET
+        settingMethodBoxes = false
+    }
+
+    // 2.0.27: plain method wording for confirm dialogs and logs.
+    private fun methodLine(m: WriteMethod): String = when (m) {
+        WriteMethod.BY_NAME -> "by name (write-flash)"
+        WriteMethod.BY_OFFSET -> "by offset (write-offset)"
     }
 
     @Suppress("DEPRECATION")
@@ -157,6 +199,10 @@ class BromUi(
         card.addView(UiStyle.actionButton(activity, "Pick DA file") { pickDocument(REQ_BROM_DA) })
         card.addView(UiStyle.actionButton(activity, "Pick auth file") { pickDocument(REQ_BROM_AUTH) })
         card.addView(UiStyle.bromButton(activity, "Connect") { connectSession() })
+        // 2.0.24: connection state at the Connect button — updated
+        // live by the connect flow (see setConnState).
+        connStateText = UiStyle.ledStatus(activity, "BROM: not connected")
+        card.addView(connStateText)
 
         card = section(
             root, "BROM device",
@@ -206,6 +252,19 @@ class BromUi(
         card.addView(writePartInput)
         writeText = UiStyle.status(activity, "No write file picked yet.")
         card.addView(writeText)
+        // 2.0.27: write method for single writes (this card and
+        // Write selected). By name = write-flash, the DA resolves
+        // the partition. By offset = write-offset at the scatter
+        // or GPT address.
+        card.addView(UiStyle.body(activity, "Write method:"))
+        singleByNameBox = UiStyle.styledCheckBox(activity, "Write by name", true) { c ->
+            if (!settingMethodBoxes) setSingleWriteMethod(if (c) WriteMethod.BY_NAME else singleWriteMethod)
+        }
+        card.addView(singleByNameBox)
+        singleByOffsetBox = UiStyle.styledCheckBox(activity, "Write by offset", false) { c ->
+            if (!settingMethodBoxes) setSingleWriteMethod(if (c) WriteMethod.BY_OFFSET else singleWriteMethod)
+        }
+        card.addView(singleByOffsetBox)
         card.addView(UiStyle.actionButton(activity, "Pick file to write") { pickDocument(REQ_BROM_WRITE_FILE) })
         card.addView(UiStyle.dangerButton(activity, "Write it") { writePartition() })
 
@@ -229,6 +288,19 @@ class BromUi(
         card.addView(blankText)
         blankCheckContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         card.addView(blankCheckContainer)
+        // 2.0.27: write method for the run. By name is the default
+        // (a plan only exists once a scatter is loaded). By name =
+        // write-flash per partition. By offset = the old path
+        // (scatter run when all selected, else write-offset).
+        card.addView(UiStyle.body(activity, "Write method:"))
+        blankflashByNameBox = UiStyle.styledCheckBox(activity, "Write by name", true) { c ->
+            if (!settingMethodBoxes) setBlankflashMethod(if (c) WriteMethod.BY_NAME else blankflashMethod)
+        }
+        card.addView(blankflashByNameBox)
+        blankflashByOffsetBox = UiStyle.styledCheckBox(activity, "Write by offset", false) { c ->
+            if (!settingMethodBoxes) setBlankflashMethod(if (c) WriteMethod.BY_OFFSET else blankflashMethod)
+        }
+        card.addView(blankflashByOffsetBox)
         card.addView(UiStyle.actionButton(activity, "Pick blankflash folder") { pickFolder() })
         card.addView(UiStyle.bromButton(activity, "Run blankflash") { runBlankflash() })
 
@@ -404,6 +476,17 @@ class BromUi(
 
     // ---------- detect / connect ----------
 
+    /** 2.0.24: update the Connection card's live state line.
+     *  Safe from any thread. Display only — nothing gates on it. */
+    private fun setConnState(text: String, kind: UiStyle.Status) {
+        activity.runOnUiThread {
+            if (::connStateText.isInitialized) {
+                connStateText.text = text
+                connStateText.setLed(kind)
+            }
+        }
+    }
+
     private fun detectDevice() {
         Thread {
             val found = Penumbra.detectMtk(activity) { blog(it) }
@@ -417,6 +500,9 @@ class BromUi(
                     val vidPid = "VID %04X PID %04X".format(first.first, first.second)
                     bromText.text = "Found: $vidPid (${if (first.second == Penumbra.BROM_PID) "BROM" else "preloader VCOM"}) — chip: not identified until connect."
                     bromText.setLed(UiStyle.Status.OK)
+                    // 2.0.24: mirror into the Connection card (only
+                    // when no session is open — never stomp "connected").
+                    if (session == null) setConnState("BROM: device seen — tap Connect", UiStyle.Status.WAIT)
                 }
             }
             if (first == null) {
@@ -455,6 +541,7 @@ class BromUi(
         activity.runOnUiThread {
             bromText.text = "Waiting for a preloader / BROM device. Plug the target in…"
             bromText.setLed(UiStyle.Status.WAIT)
+            setConnState("BROM: waiting for device…", UiStyle.Status.WAIT)
         }
         revealLogFn()
         Thread {
@@ -462,6 +549,10 @@ class BromUi(
                 val deadline = SystemClock.uptimeMillis() + 60_000L
                 var connected = false
                 var cycle = 0
+                // 2.0.27: a wedged phone is not a wrong DA — when
+                // the dead-session pattern fires, the failure lines
+                // say force reboot only, never wrong DA/auth.
+                var lastFailureWasDead = false
                 while (cycle < 3 && SystemClock.uptimeMillis() < deadline && !connected) {
                     cycle++
                     var waitedLog = false
@@ -479,11 +570,23 @@ class BromUi(
                     activity.runOnUiThread {
                         bromText.text = "Preloader / BROM device seen. Running Antumbra connect (cycle $cycle/3)…"
                         bromText.setLed(UiStyle.Status.WAIT)
+                        setConnState("BROM: connecting (cycle $cycle/3)…", UiStyle.Status.WAIT)
                     }
                     val s = PenumbraSession(activity, da, auth)
                     session = s
                     val probe = s.connectProbe { blog(it) }
                     if (!probe.isOk()) {
+                        if (s.lastRunDeviceDead()) {
+                            // 2.0.27: the phone stopped answering.
+                            // The probe text already says force
+                            // reboot — do not add the wrong-DA line,
+                            // and do not burn more cycles on a
+                            // wedged phone.
+                            lastFailureWasDead = true
+                            blog("BROM FAILED: connect: ${probe.text()}")
+                            closeSession()
+                            break
+                        }
                         if (isTransportFailure(probe.text())) {
                             blog("BROM connect (cycle $cycle/3): connect lost the transport: ${probe.text()} — re-scanning for the next preloader appearance.")
                             closeSession()
@@ -505,20 +608,27 @@ class BromUi(
                     activity.runOnUiThread {
                         bromText.text = "Connected — ${probe.text()}"
                         bromText.setLed(UiStyle.Status.OK)
+                        setConnState("BROM: connected — ${probe.text()}", UiStyle.Status.OK)
                     }
                     blog("BROM connected. Next: Check GPT (optional) — or run a read/write/blankflash directly.")
                     connected = true
                 }
                 if (!connected) {
-                    blog("BROM FAILED: connect did not complete in 3 cycles / 60 s — plug the target in and tap Connect again.")
+                    if (lastFailureWasDead) {
+                        blog("BROM FAILED: connect stopped — the device stopped answering. Force reboot the target phone (hold power until it restarts), then tap Connect again.")
+                    } else {
+                        blog("BROM FAILED: connect did not complete in 3 cycles / 60 s — plug the target in and tap Connect again.")
+                    }
                     activity.runOnUiThread {
                         bromText.text = "Connect failed — no preloader / BROM device found in 60 s (see log)."
                         bromText.setLed(UiStyle.Status.FAIL)
+                        setConnState("BROM: connect failed (see log)", UiStyle.Status.FAIL)
                         Toast.makeText(activity, "Connect failed — see log", Toast.LENGTH_LONG).show()
                     }
                 }
             } catch (e: Exception) {
                 blog("BROM FAILED: connect stopped: ${e.message} — tap Connect again, it re-scans from scratch")
+                setConnState("BROM: connect failed (see log)", UiStyle.Status.FAIL)
             } finally {
                 bromConnecting = false
             }
@@ -531,6 +641,8 @@ class BromUi(
         } catch (_: Exception) {
         }
         session = null
+        // 2.0.24: the Connection card shows it right away.
+        setConnState("BROM: not connected", UiStyle.Status.INFO)
     }
 
     private fun isTransportFailure(reason: String): Boolean {
@@ -776,6 +888,7 @@ class BromUi(
         confirmFn(
             "Write ${selected.size} device partition(s)?",
             "Operation: antumbra write from ${writeFileName ?: file.name}\n" +
+                "Method: ${methodLine(singleWriteMethod)}\n" +
                 "File: ${file.length()} bytes, SHA-256: $writeFileSha\n$names$brickNote",
         ) {
             val s = session ?: run {
@@ -787,16 +900,27 @@ class BromUi(
                 acquireWakeFn()
                 try {
                     for (p in selected) {
-                        blog("BROM write selected: ${p.name} from ${file.name} (${file.length()} bytes)")
+                        blog("BROM write selected: ${p.name} from ${file.name} (${file.length()} bytes), method ${methodLine(singleWriteMethod)}")
                         val r = try {
                             val entry = scatterEntryFor(p.name)
-                            // 2.0.20: partitions from the raw GPT read
-                            // are written at their GPT offset; the pgpt
-                            // fallback list keeps the old routing
-                            // (scatter entry, else name-based).
-                            if (s.partsFromRawGpt) s.writePartitionOffset(p, file) { blog(it) }
-                            else if (entry != null) s.writeScatterEntry(entry, file) { blog(it) }
-                            else s.writePartition(p.name, file) { blog(it) }
+                            // 2.0.27: the method is the user's pick
+                            // (BROM write card). By name goes through
+                            // write-flash and the DA answers as-is.
+                            // By offset uses the GPT offset (raw GPT
+                            // read), the scatter address, or the
+                            // DA-reported pgpt address — and says so
+                            // plainly when none is known.
+                            if (singleWriteMethod == WriteMethod.BY_NAME) {
+                                s.writePartition(p.name, file) { blog(it) }
+                            } else if (s.partsFromRawGpt) {
+                                s.writePartitionOffset(p, file) { blog(it) }
+                            } else if (entry != null) {
+                                s.writeScatterEntry(entry, file, WriteMethod.BY_OFFSET) { blog(it) }
+                            } else if (p.startByte > 0L) {
+                                s.writePartitionOffset(p, file) { blog(it) }
+                            } else {
+                                BromResult.Fail("No offset known for ${p.name} — read the GPT or load a scatter, or pick Write by name")
+                            }
                         } catch (e: Exception) {
                             blog("BROM write selected stopped: ${p.name} failed mid-write (${e.message}) — USB disconnect or DA error. No retry: a partial write must not be re-run blind.")
                             activity.runOnUiThread {
@@ -1073,10 +1197,6 @@ class BromUi(
         } else ""
         val boot1Note = if (isBoot1) "\nPreloader writes are routed by the DA to the BOOT1 hardware region." else ""
         val scatterEntry = scatterEntryFor(part)
-        val scatterNote = if (scatterEntry != null) {
-            "\nScatter address: 0x${scatterEntry.scatterLinearStart.toString(16)} " +
-                "(writes at the scatter address, no GPT read)"
-        } else ""
         // 2.0.20: when the device GPT was read raw and this name is
         // in it (and no scatter entry claims it), the write goes to
         // the phone's GPT offset.
@@ -1085,14 +1205,22 @@ class BromUi(
         } else {
             null
         }
-        val gptNote = if (scatterEntry == null && gptPart != null) {
-            "\nGPT offset: 0x${gptPart.startByte.toString(16)} (writes at the phone's GPT offset)"
-        } else ""
+        // 2.0.27: the note follows the picked method. By name needs
+        // no address. By offset says which address it will use, or
+        // that none is known.
+        val methodNote = when (singleWriteMethod) {
+            WriteMethod.BY_NAME -> "\nMethod: by name (write-flash). The DA resolves the partition."
+            WriteMethod.BY_OFFSET -> when {
+                scatterEntry != null -> "\nMethod: by offset (write-offset). Scatter address: 0x${scatterEntry.scatterLinearStart.toString(16)}"
+                gptPart != null -> "\nMethod: by offset (write-offset). GPT offset: 0x${gptPart.startByte.toString(16)}"
+                else -> "\nMethod: by offset (write-offset) — but no scatter or GPT offset is known for this partition."
+            }
+        }
         confirmFn(
             "Write $part?",
             "Operation: antumbra write $part from ${writeFileName ?: file.name}\n" +
                 "Size: ${file.length()} bytes\nSHA-256: $writeFileSha\n" +
-                "Writes are verified by read-back.$boot1Note$scatterNote$gptNote\n\n" +
+                "Writes are verified by read-back.$boot1Note$methodNote\n\n" +
                 "There is no backup of this partition. This overwrites it.$brickNote",
         ) { runSingleWrite(part, file) }
     }
@@ -1106,7 +1234,7 @@ class BromUi(
         Thread {
             acquireWakeFn()
             try {
-                blog("BROM write: $part from ${file.name} (${file.length()} bytes)")
+                blog("BROM write: $part from ${file.name} (${file.length()} bytes), method ${methodLine(singleWriteMethod)}")
                 val r = try {
                     val entry = scatterEntryFor(part)
                     val gptPart = if (s.partsFromRawGpt) {
@@ -1114,9 +1242,22 @@ class BromUi(
                     } else {
                         null
                     }
-                    if (entry != null) s.writeScatterEntry(entry, file) { blog(it) }
-                    else if (gptPart != null) s.writePartitionOffset(gptPart, file) { blog(it) }
-                    else s.writePartition(part, file) { blog(it) }
+                    // 2.0.27: the picked method decides. By name
+                    // goes through write-flash (scatter entry when
+                    // one is loaded, for its size check and BOOT1
+                    // routing) and the DA answers as-is. By offset
+                    // uses the scatter address or the GPT offset,
+                    // and fails plainly when neither is known.
+                    when (singleWriteMethod) {
+                        WriteMethod.BY_NAME ->
+                            if (entry != null) s.writeScatterEntry(entry, file, WriteMethod.BY_NAME) { blog(it) }
+                            else s.writePartition(part, file) { blog(it) }
+                        WriteMethod.BY_OFFSET -> when {
+                            entry != null -> s.writeScatterEntry(entry, file, WriteMethod.BY_OFFSET) { blog(it) }
+                            gptPart != null -> s.writePartitionOffset(gptPart, file) { blog(it) }
+                            else -> BromResult.Fail("No offset known for $part — load a scatter or read the GPT, or pick Write by name")
+                        }
+                    }
                 } catch (e: Exception) {
                     blog("BROM write stopped: $part failed mid-write (${e.message}) — USB disconnect or DA error. No retry: a partial write must not be re-run blind.")
                     activity.runOnUiThread {
@@ -1182,6 +1323,13 @@ class BromUi(
                 }
                 blog("BROM blankflash: staged $staged files from the picked folder")
                 blankflashScatterFile = BromScatter.findScatterFile(stagedDir)
+                // 2.0.26: any scatter XML is accepted; say which one
+                // was picked (or that none was found).
+                if (blankflashScatterFile != null) {
+                    blog("BROM blankflash: using scatter file ${blankflashScatterFile!!.name}")
+                } else {
+                    blog("BROM blankflash: no scatter XML found in the picked folder")
+                }
                 val result = BromScatter.buildPlan(stagedDir)
                 val plan = when (result) {
                     is ScatterPlanResult.Fail -> {
@@ -1229,7 +1377,7 @@ class BromUi(
                     blankflashGptCheckbox = gptBox
                     blankCheckContainer.addView(gptBox)
                 }
-                blog("BROM blankflash plan (${plan.entries.size}/11, ${plan.project}, ${plan.storageType}):\n$planText$warnText$gptText")
+                blog("BROM blankflash plan (${plan.entries.size}/11, ${plan.project}, ${plan.storageType}, scatter ${plan.scatterFileName}):\n$planText$warnText$gptText")
             } catch (e: Exception) {
                 activity.runOnUiThread {
                     blankText.text = "Could not read folder: ${e.message}"
@@ -1289,6 +1437,7 @@ class BromUi(
         confirmFn(
             title,
             "$gptLine$summary\n\n" +
+                "Method: ${methodLine(blankflashMethod)}\n\n" +
                 gptNote +
                 "The run stops on the first failure. There is no auto-retry. " +
                 "A reset runs at the end, so the phone reboots into fastboot.",
@@ -1300,8 +1449,18 @@ class BromUi(
                 try {
                     val what = if (writeGpt) "GPT + ${selectedEntries.size} partition(s)" else "${selectedEntries.size} partition(s), no GPT"
                     blog("BROM blankflash: starting $what")
+                    // 2.0.26 run header: exactly which files this run
+                    // uses. Plain facts only — any DA/auth file is
+                    // accepted, nothing here checks or judges them.
+                    blog(
+                        "BROM blankflash run header:\n" +
+                            "  scatter: ${plan.scatterFileName}\n" +
+                            "  method: ${methodLine(blankflashMethod)}\n" +
+                            "  DA: ${daFile?.name ?: "none"} (sha256=$daSha)\n" +
+                            "  auth: ${authFile?.name ?: "none"} (sha256=$authSha)"
+                    )
                     val r = try {
-                        s.runBlankflash(plan, selectedEntries, writeGpt, scatterFile) { blog(it) }
+                        s.runBlankflash(plan, selectedEntries, writeGpt, scatterFile, blankflashMethod) { blog(it) }
                     } catch (e: Exception) {
                         blog("BROM blankflash stopped: run failed mid-way (${e.message}) — USB disconnect or DA error. No retry.")
                         activity.runOnUiThread {

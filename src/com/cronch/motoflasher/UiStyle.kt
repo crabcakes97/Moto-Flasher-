@@ -288,6 +288,14 @@ object UiStyle {
      * colour, optional 3dp accent bar on the left edge (primary
      * actions). Pressed = solid accent fill (invert). Custom drawable:
      * GradientDrawable cannot cut corners.
+     *
+     * 2.0.24 detail pass (Kyle: the flat fill read generic): the fill
+     * is a subtle vertical gradient (fill → fillBottom, a step
+     * darker), with a 1px highlight line just inside the top edge
+     * and a 1px shade line just inside the bottom edge — machined
+     * depth, same chamfer language. fillBottom defaults to fill
+     * (flat) for solid states: pressed buttons, DONE chips, the
+     * active tab block.
      */
     class ChamferDrawable(
         private val fill: Int,
@@ -296,10 +304,19 @@ object UiStyle {
         private val chamferPx: Float,
         private val leftBar: Int = 0,
         private val leftBarPx: Float = 0f,
+        private val fillBottom: Int = fill,
     ) : Drawable() {
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fill; style = Paint.Style.FILL }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = border; style = Paint.Style.STROKE; strokeWidth = borderPx }
         private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = leftBar; style = Paint.Style.FILL }
+        private val hlPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = blend(fill, Color.WHITE, 0.22f); style = Paint.Style.STROKE
+            strokeWidth = maxOf(1f, borderPx * 0.66f)
+        }
+        private val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = blend(fillBottom, Color.BLACK, 0.30f); style = Paint.Style.STROKE
+            strokeWidth = maxOf(1f, borderPx * 0.66f)
+        }
         private val path = Path()
 
         override fun onBoundsChange(bounds: Rect) {
@@ -316,32 +333,62 @@ object UiStyle {
             path.lineTo(l + c, b); path.lineTo(l, b - c)
             path.lineTo(l, t + c)
             path.close()
+            fillPaint.shader = if (fillBottom != fill) {
+                android.graphics.LinearGradient(
+                    0f, bounds.top.toFloat(), 0f, bounds.bottom.toFloat(),
+                    fill, fillBottom, android.graphics.Shader.TileMode.CLAMP,
+                )
+            } else {
+                null
+            }
         }
 
         override fun draw(canvas: Canvas) {
             canvas.drawPath(path, fillPaint)
+            canvas.save()
+            canvas.clipPath(path)
             if (leftBarPx > 0f) {
-                canvas.save()
-                canvas.clipPath(path)
                 canvas.drawRect(
                     bounds.left.toFloat(), bounds.top.toFloat(),
                     bounds.left + leftBarPx, bounds.bottom.toFloat(), barPaint,
                 )
-                canvas.restore()
             }
+            // 2.0.24: machined edges — highlight inside the top,
+            // shade inside the bottom, both clipped to the chamfer.
+            val hlY = bounds.top + borderPx + hlPaint.strokeWidth / 2
+            val shY = bounds.bottom - borderPx - shadePaint.strokeWidth / 2
+            if (shY > hlY) {
+                canvas.drawLine(bounds.left.toFloat(), hlY, bounds.right.toFloat(), hlY, hlPaint)
+                canvas.drawLine(bounds.left.toFloat(), shY, bounds.right.toFloat(), shY, shadePaint)
+            }
+            canvas.restore()
             canvas.drawPath(path, borderPaint)
         }
 
         override fun setAlpha(alpha: Int) {
             fillPaint.alpha = alpha; borderPaint.alpha = alpha; barPaint.alpha = alpha
+            hlPaint.alpha = alpha; shadePaint.alpha = alpha
         }
 
         override fun setColorFilter(cf: ColorFilter?) {
             fillPaint.colorFilter = cf; borderPaint.colorFilter = cf; barPaint.colorFilter = cf
+            hlPaint.colorFilter = cf; shadePaint.colorFilter = cf
         }
 
         @Deprecated("deprecated in API 29")
         override fun getOpacity(): Int = PixelFormat.OPAQUE
+
+        /** 2.0.24: shadow outline follows the chamfered shape, so
+         *  elevation shadows (see lift) hug the cut corners instead
+         *  of casting a plain rectangle. The chamfered rect is
+         *  convex, which setConvexPath requires. */
+        override fun getOutline(outline: android.graphics.Outline) {
+            if (path.isEmpty) {
+                super.getOutline(outline)
+                return
+            }
+            outline.setConvexPath(path)
+        }
     }
 
     /**
@@ -420,15 +467,42 @@ object UiStyle {
 
         @Deprecated("deprecated in API 29")
         override fun getOpacity(): Int = PixelFormat.OPAQUE
+
+        /** 2.0.24: shadow outline = the panel's rounded rect, so
+         *  card elevation shadows match the panel shape. */
+        override fun getOutline(outline: android.graphics.Outline) {
+            val b = bounds
+            if (b.isEmpty) {
+                super.getOutline(outline)
+                return
+            }
+            val p = Path()
+            p.addRoundRect(
+                RectF(
+                    b.left + borderPx / 2, b.top + borderPx / 2,
+                    b.right - borderPx / 2, b.bottom - borderPx / 2,
+                ),
+                radiusPx, radiusPx, Path.Direction.CW,
+            )
+            outline.setConvexPath(p)
+        }
     }
 
-    /** Chamfered button background, normal + pressed (invert) states. */
+    /** Chamfered button background, normal + pressed (invert) states.
+     *  2.0.24: the normal fill eases from accent-toward-black at the
+     *  top to a step darker at the bottom (gradient in
+     *  ChamferDrawable); pressed stays solid accent. */
     private fun chamfered(accent: Int, pressed: Int, ctx: Context, primary: Boolean = false): StateListDrawable {
         val density = ctx.resources.displayMetrics.density
         val borderPx = 1.5f * density
         val chamferPx = ctx.dp(6).toFloat()
         val barPx = if (primary) ctx.dp(3).toFloat() else 0f
-        val normal = ChamferDrawable(blend(accent, Color.BLACK, 0.78f), accent, borderPx, chamferPx, accent, barPx)
+        // 2.0.25: subtler gradient (was 0.74 → 0.88, read muddy) —
+        // a gentle top-light falloff, closer to machined metal.
+        val normal = ChamferDrawable(
+            blend(accent, Color.BLACK, 0.80f), accent, borderPx, chamferPx, accent, barPx,
+            fillBottom = blend(accent, Color.BLACK, 0.88f),
+        )
         val down = ChamferDrawable(pressed, accent, borderPx, chamferPx, accent, barPx)
         return StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed), down)
@@ -487,18 +561,24 @@ object UiStyle {
         orientation = LinearLayout.VERTICAL
         background = PanelDrawable(
             CARD, CARD_STROKE, blend(CARD, Color.WHITE, 0.16f),
-            ctx.dp(2).toFloat(), ctx.dp(1).toFloat(),
+            // 2.0.25: 4dp corner (was 2) — softer premium panel,
+            // and a touch more air between cards (14dp).
+            ctx.dp(4).toFloat(), ctx.dp(1).toFloat(),
         )
+        // 2.0.24: cards lift off the page gradient.
+        lift(this, 2, MAGENTA)
         setPadding(ctx.dp(16), ctx.dp(16), ctx.dp(16), ctx.dp(16))
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { bottomMargin = ctx.dp(12) }
+        ).apply { bottomMargin = ctx.dp(14) }
     }
 
     /** Section header inside a card — condensed bold, accent colour,
      *  uppercase, letter-spaced. One pattern everywhere: accent text
-     *  + full-width accent rule (divider below). */
+     *  + full-width accent rule (divider below). 2.0.25: slim
+     *  vertical accent bar in front of the text — a machined
+     *  marker that ties the header to the button language. */
     fun sectionTitle(ctx: Context, text: String): TextView = TextView(ctx).apply {
         this.text = text
         isAllCaps = true
@@ -507,6 +587,29 @@ object UiStyle {
         setTextColor(MAGENTA)
         applyHeadingFont(this)
         setPadding(0, 0, 0, ctx.dp(4))
+        // 2.0.25: a slim vertical accent bar instead of the old
+        // square bullet — same machined language, cleaner read.
+        val bullet = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = ctx.dp(1).toFloat()
+            setColor(MAGENTA)
+            setBounds(0, 0, ctx.dp(3), ctx.dp(15))
+        }
+        setCompoundDrawables(bullet, null, null, null)
+        compoundDrawablePadding = ctx.dp(10)
+    }
+
+    /** 2.0.24: small dim group label inside a card (Val tab groups:
+     *  Patch / Unlock key / LK file / Flash). Condensed, uppercase,
+     *  dim — a signpost, not a second header. */
+    fun subTitle(ctx: Context, text: String): TextView = TextView(ctx).apply {
+        this.text = text
+        isAllCaps = true
+        letterSpacing = 0.1f
+        textSize = 12f
+        setTextColor(TEXT_DIM)
+        applyHeadingFont(this)
+        setPadding(0, ctx.dp(10), 0, ctx.dp(2))
     }
 
     /** Full-width accent rule under a section header. */
@@ -541,13 +644,46 @@ object UiStyle {
      *  unknown until setLed/setStatus says otherwise). The LED is a
      *  compound drawable, so every existing text set keeps working. */
     fun ledStatus(ctx: Context, initial: String): TextView = status(ctx, initial).apply {
+        // 2.0.25: a real round LED with a machined ring, not the
+        // old square glyph — square read cheap at a glance.
         val led = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
+            shape = GradientDrawable.OVAL
             setColor(LED_OFF)
+            setStroke(maxOf(1, ctx.dp(1)), blend(LED_OFF, Color.WHITE, 0.35f))
             setBounds(0, 0, ctx.dp(10), ctx.dp(10))
         }
         setCompoundDrawables(led, null, null, null)
-        compoundDrawablePadding = ctx.dp(8)
+        compoundDrawablePadding = ctx.dp(10)
+    }
+
+    /** Horizontal row with baseline alignment OFF.
+     *  2.0.24: LinearLayout defaults to baselineAligned=true, which
+     *  lines children up by their first text baseline instead of
+     *  their tops — in a button row, a 2-line label pushes its
+     *  button down below its 1-line partner and the row height
+     *  (max ascent + max descent) can come out shorter than the
+     *  tall button, so its bottom edge clips against the next
+     *  view. That is the REBOOT SIDELOAD bug from Kyle's 2.0.23
+     *  screenshot. Every horizontal row in the app goes through
+     *  here now; row buttons also carry MATCH_PARENT height, so
+     *  tops and bottoms line up exactly. */
+    fun row(ctx: Context): LinearLayout = LinearLayout(ctx).apply {
+        orientation = LinearLayout.HORIZONTAL
+        isBaselineAligned = false
+    }
+
+    /** 2.0.24: real drop shadow (Kyle: buttons and cards should
+     *  lift off the background). Elevation + the drawable's own
+     *  outline (ChamferDrawable / PanelDrawable getOutline), spot
+     *  shadow tinted with the accent at low alpha so the lift
+     *  reads on the near-black cards instead of vanishing into
+     *  them. Ambient shadow stays black. */
+    fun lift(v: View, elevDp: Int, spot: Int) {
+        v.elevation = v.context.dp(elevDp).toFloat()
+        v.outlineSpotShadowColor = Color.argb(
+            0x66, Color.red(spot), Color.green(spot), Color.blue(spot),
+        )
+        v.outlineAmbientShadowColor = Color.BLACK
     }
 
     /** 2.0.13: quick press feedback — scale to 0.97 on finger-down,
@@ -578,6 +714,8 @@ object UiStyle {
         isAllCaps = true
         letterSpacing = 0.06f
         background = chamfered(accent, pressed, ctx, primary)
+        // 2.0.24: drop shadow in the button's own accent.
+        lift(this, 3, accent)
         setTextColor(Color.WHITE)
         applyFont(ctx, this, bold = true)
         textSize = 15f
@@ -587,7 +725,16 @@ object UiStyle {
         setPadding(ctx.dp(16), ctx.dp(8), ctx.dp(16), ctx.dp(8))
         layoutParams = if (row) {
             // Shares a horizontal row evenly with its siblings.
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            // 2.0.24: MATCH_PARENT height (was WRAP_CONTENT) — in a
+            // row, a 2-line label ("REBOOT SIDELOAD") made its
+            // button taller than its 1-line partner ("REBOOT EDL"),
+            // and with LinearLayout's default baseline alignment the
+            // taller button also sat lower and clipped against the
+            // next view (Kyle's 2.0.23 screenshot). MATCH_PARENT +
+            // UiStyle.row() (baselineAligned off) makes every
+            // button in a row the same height, tops and bottoms
+            // lined up — the same fix gridButton already had.
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                 leftMargin = ctx.dp(4)
                 rightMargin = ctx.dp(4)
                 topMargin = ctx.dp(4)
@@ -656,6 +803,8 @@ object UiStyle {
             } else {
                 chamfered(PURPLE, GHOST_PRESSED, ctx)
             }
+            // 2.0.24: theme tiles lift like every other button.
+            lift(this, 3, if (selected) MAGENTA else PURPLE)
             setTextColor(Color.WHITE)
             applyFont(ctx, this, bold = true)
             textSize = 10f
@@ -665,8 +814,10 @@ object UiStyle {
             gravity = Gravity.CENTER
             minHeight = ctx.dp(52)
             setPadding(ctx.dp(2), ctx.dp(8), ctx.dp(2), ctx.dp(8))
+            // 2.0.24: MATCH_PARENT height like every other row
+            // button, so a theme row is one even band.
             layoutParams = LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f,
             ).apply {
                 leftMargin = ctx.dp(4)
                 rightMargin = ctx.dp(4)
@@ -690,11 +841,38 @@ object UiStyle {
         isAllCaps = true
         letterSpacing = 0.04f
         background = chamfered(PURPLE, GHOST_PRESSED, ctx)
+        lift(this, 3, PURPLE) // 2.0.24: drop shadow
         setTextColor(Color.WHITE)
         applyFont(ctx, this, bold = true)
         textSize = 13f
         // 2.0.15: aligned with styledButton — 52dp min height,
         // 8dp vertical padding (was 48dp / 10dp).
+        minHeight = ctx.dp(52)
+        setPadding(ctx.dp(8), ctx.dp(8), ctx.dp(8), ctx.dp(8))
+        layoutParams = LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.MATCH_PARENT, 1f,
+        ).apply {
+            leftMargin = ctx.dp(4)
+            rightMargin = ctx.dp(4)
+            topMargin = ctx.dp(4)
+            bottomMargin = ctx.dp(4)
+        }
+        addPressFeedback(this)
+        setOnClickListener { fn() }
+    }
+
+    /** 2.0.24: primary (accent + left bar) version of gridButton —
+     *  same 13sp / tight padding / MATCH_PARENT height recipe for
+     *  dense 3-across rows (Val "Flash LK to lk / lk_a / lk_b"). */
+    fun gridActionButton(ctx: Context, text: String, fn: () -> Unit): Button = Button(ctx).apply {
+        this.text = text
+        isAllCaps = true
+        letterSpacing = 0.04f
+        background = chamfered(MAGENTA, MAGENTA_PRESSED, ctx, primary = true)
+        lift(this, 3, MAGENTA) // 2.0.24: drop shadow
+        setTextColor(Color.WHITE)
+        applyFont(ctx, this, bold = true)
+        textSize = 13f
         minHeight = ctx.dp(52)
         setPadding(ctx.dp(8), ctx.dp(8), ctx.dp(8), ctx.dp(8))
         layoutParams = LinearLayout.LayoutParams(
@@ -728,11 +906,16 @@ object UiStyle {
             background = ChamferDrawable(
                 INPUT_BG, PURPLE, ctx.dp(1).toFloat(), ctx.dp(6).toFloat(),
             )
+            lift(this, 2, PURPLE) // 2.0.24: drop shadow
             setTextColor(TEXT)
             setHintTextColor(INPUT_HINT)
             applyFont(ctx, this)
             textSize = 15f
-            setPadding(ctx.dp(12), ctx.dp(10), ctx.dp(12), ctx.dp(10))
+            // 2.0.25: inputs match the 52dp button height so a
+            // field next to a button lines up instead of sitting
+            // short — one control height across the app.
+            minHeight = ctx.dp(52)
+            setPadding(ctx.dp(14), ctx.dp(12), ctx.dp(14), ctx.dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -761,6 +944,72 @@ object UiStyle {
         return logoBanner
     }
 
+    /** 2.0.24: title-bar bolt mark (Kyle: the plain stroke bolt read
+     *  generic). A chunky FILLED bolt with a darker echo bolt offset
+     *  up-left (double-strike shadow), two speed ticks at the lower
+     *  left, and an engraved chamfered frame inside the accent
+     *  block — hand-cut, not a stock glyph. Drawn on the same
+     *  24-unit grid as TabIconView. MainActivity alpha-pulses this
+     *  view while an operation runs, same as the old bolt icon. */
+    class BoltMarkView(ctx: Context) : View(ctx) {
+        private val boltPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ON_ACCENT; style = Paint.Style.FILL
+        }
+        private val echoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = blend(MAGENTA, Color.BLACK, 0.45f); style = Paint.Style.FILL
+        }
+        private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = blend(MAGENTA, Color.BLACK, 0.35f); style = Paint.Style.STROKE
+            strokeWidth = 1.2f * ctx.resources.displayMetrics.density
+        }
+        private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ON_ACCENT; style = Paint.Style.STROKE
+            strokeWidth = 1.6f * ctx.resources.displayMetrics.density
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val boltPath = Path()
+        private val framePath = Path()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val s = minOf(w, h) / 24f
+            val ox = (w - 24f * s) / 2f
+            val oy = (h - 24f * s) / 2f
+            fun x(v: Float) = ox + v * s
+            fun y(v: Float) = oy + v * s
+            // Engraved frame: chamfered square inset inside the block.
+            val fi = 1.2f
+            val fc = 2.5f
+            framePath.reset()
+            framePath.moveTo(x(fi + fc), y(fi))
+            framePath.lineTo(x(24f - fi - fc), y(fi)); framePath.lineTo(x(24f - fi), y(fi + fc))
+            framePath.lineTo(x(24f - fi), y(24f - fi - fc)); framePath.lineTo(x(24f - fi - fc), y(24f - fi))
+            framePath.lineTo(x(fi + fc), y(24f - fi)); framePath.lineTo(x(fi), y(24f - fi - fc))
+            framePath.lineTo(x(fi), y(fi + fc))
+            framePath.close()
+            canvas.drawPath(framePath, framePaint)
+            // Chunky filled bolt.
+            boltPath.reset()
+            boltPath.moveTo(x(13.5f), y(2.5f))
+            boltPath.lineTo(x(6f), y(13f)); boltPath.lineTo(x(10.5f), y(13f))
+            boltPath.lineTo(x(8.5f), y(21.5f)); boltPath.lineTo(x(18f), y(10f))
+            boltPath.lineTo(x(13f), y(10f))
+            boltPath.close()
+            // Echo bolt first (offset shadow), then the main strike.
+            canvas.save()
+            canvas.translate(-1.4f * s, -1.4f * s)
+            canvas.drawPath(boltPath, echoPaint)
+            canvas.restore()
+            canvas.drawPath(boltPath, boltPaint)
+            // Speed ticks, lower left.
+            canvas.drawLine(x(3.8f), y(15.8f), x(6.8f), y(15.8f), tickPaint)
+            canvas.drawLine(x(4.8f), y(18.8f), x(7.4f), y(18.8f), tickPaint)
+        }
+    }
+
     /** The top app bar. 2.0.12: the right side (version + root
      *  status) is gone — Kyle's order; root state shows in the Home
      *  Status card. 2.0.13: rebuilt in the 2.0.12 GUI language —
@@ -769,24 +1018,26 @@ object UiStyle {
      *  underline. The words stay: "MOTO FLASHER" over
      *  "BROM · FASTBOOT · PENUMBRA". [bolt] is the bolt icon view,
      *  exposed so MainActivity can pulse its glow while an
-     *  operation runs. */
+     *  operation runs. 2.0.24: the bolt is BoltMarkView now
+     *  (filled double-strike bolt + engraved frame) and the block
+     *  gets the gradient fill. */
     data class AppBar(val bar: LinearLayout, val bolt: View)
 
     fun appBar(ctx: Context): AppBar {
-        // Bolt block: solid accent chamfered square, bolt icon on top.
-        val boltIcon = TabIconView(ctx, 1).apply {
-            iconColor = ON_ACCENT
+        // Bolt block: accent chamfered square, bolt mark on top.
+        val boltIcon = BoltMarkView(ctx).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
-            ).apply { setMargins(ctx.dp(7), ctx.dp(7), ctx.dp(7), ctx.dp(7)) }
+            ).apply { setMargins(ctx.dp(5), ctx.dp(5), ctx.dp(5), ctx.dp(5)) }
         }
         val boltBlock = FrameLayout(ctx).apply {
             background = ChamferDrawable(
                 MAGENTA, MAGENTA, ctx.dp(1).toFloat(), ctx.dp(8).toFloat(),
+                fillBottom = blend(MAGENTA, Color.BLACK, 0.18f),
             )
-            layoutParams = LinearLayout.LayoutParams(ctx.dp(46), ctx.dp(46)).apply {
-                rightMargin = ctx.dp(12)
+            layoutParams = LinearLayout.LayoutParams(ctx.dp(48), ctx.dp(48)).apply {
+                rightMargin = ctx.dp(14)
             }
             addView(boltIcon)
         }
@@ -795,7 +1046,7 @@ object UiStyle {
             gravity = Gravity.CENTER_VERTICAL
             addView(TextView(ctx).apply {
                 text = rainbow("MOTO FLASHER")
-                textSize = 23f
+                textSize = 24f
                 letterSpacing = 0.08f
                 applyHeadingFont(this)
                 setShadowLayer(5f, 0f, 0f, 0xFF000000.toInt())
@@ -811,6 +1062,7 @@ object UiStyle {
         }
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false // 2.0.24: see row()
             gravity = Gravity.CENTER_VERTICAL
             // Subtle gradient (accent-tinted top easing into the card
             // colour) with chamfered bottom corners to match the
@@ -937,14 +1189,22 @@ object UiStyle {
                 icon.iconColor = if (i == index) ON_ACCENT else TEXT_DIM
             }
             cells.forEachIndexed { i, cell ->
+                // 2.0.25: 6dp chamfer — one cut size across buttons
+                // and tiles (was 7 here, 8 on chips/blocks, 6 on
+                // buttons: three sizes read as three languages).
+                // Gradient fill + elevation on the active tile —
+                // angled and lifted, not a plain square. Inactive
+                // cells stay flat.
                 cell.background = if (i == index) {
                     ChamferDrawable(
                         MAGENTA, MAGENTA,
-                        view.context.dp(1).toFloat(), view.context.dp(4).toFloat(),
+                        view.context.dp(1).toFloat(), view.context.dp(6).toFloat(),
+                        fillBottom = blend(MAGENTA, Color.BLACK, 0.18f),
                     )
                 } else {
                     ColorDrawable(Color.TRANSPARENT)
                 }
+                cell.elevation = if (i == index) view.context.dp(3).toFloat() else 0f
             }
         }
     }
@@ -955,6 +1215,7 @@ object UiStyle {
         val cells = mutableListOf<LinearLayout>()
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false // 2.0.24: see row()
             setBackgroundColor(CARD)
             setPadding(ctx.dp(4), 0, ctx.dp(4), 0)
         }
@@ -989,11 +1250,16 @@ object UiStyle {
                 setPadding(0, ctx.dp(6), 0, ctx.dp(6))
                 // First tab is active at build time: solid accent block
                 // now; select() takes over after that.
+                // 2.0.25: matches select() — 6dp chamfer, gradient, lift.
                 background = if (i == 0) {
-                    ChamferDrawable(MAGENTA, MAGENTA, ctx.dp(1).toFloat(), ctx.dp(4).toFloat())
+                    ChamferDrawable(
+                        MAGENTA, MAGENTA, ctx.dp(1).toFloat(), ctx.dp(6).toFloat(),
+                        fillBottom = blend(MAGENTA, Color.BLACK, 0.18f),
+                    )
                 } else {
                     ColorDrawable(Color.TRANSPARENT)
                 }
+                if (i == 0) lift(this, 3, MAGENTA)
                 setOnClickListener { onSelect(i) }
                 addView(icon)
                 addView(label)
@@ -1033,25 +1299,27 @@ object UiStyle {
                 CARD, CARD_STROKE, blend(CARD, Color.WHITE, 0.16f),
                 ctx.dp(2).toFloat(), ctx.dp(1).toFloat(),
             )
-            setPadding(ctx.dp(20), ctx.dp(20), ctx.dp(20), ctx.dp(16))
+            // 2.0.25: a little more air — dialogs read finished,
+            // not cramped.
+            setPadding(ctx.dp(22), ctx.dp(22), ctx.dp(22), ctx.dp(18))
         }
         body.addView(TextView(ctx).apply {
             text = title
             isAllCaps = true
             letterSpacing = 0.06f
-            textSize = 18f
+            textSize = 19f
             setTextColor(MAGENTA)
             applyHeadingFont(this)
-            setPadding(0, 0, 0, ctx.dp(8))
+            setPadding(0, 0, 0, ctx.dp(10))
         })
         body.addView(TextView(ctx).apply {
             text = message
             textSize = 15f
             setTextColor(TEXT)
             applyFont(ctx, this)
-            setPadding(0, 0, 0, ctx.dp(16))
+            setPadding(0, 0, 0, ctx.dp(18))
         })
-        val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val row = row(ctx)
         var answered = false
         row.addView(rowGhostButton(ctx, negativeLabel) {
             answered = true
@@ -1314,6 +1582,8 @@ object UiStyle {
         includeFontPadding = false
         applyHeadingFont(this)
         setPadding(ctx.dp(2), ctx.dp(4), ctx.dp(2), ctx.dp(4))
+        // 2.0.24: chips lift like the other tiles.
+        lift(this, 2, MAGENTA)
         layoutParams = LinearLayout.LayoutParams(0, ctx.dp(28), 1f).apply {
             leftMargin = ctx.dp(2)
             rightMargin = ctx.dp(2)
@@ -1341,6 +1611,8 @@ object UiStyle {
     fun setChipState(chip: TextView, state: ChipState) {
         val ctx = chip.context
         val borderPx = 1.5f * ctx.resources.displayMetrics.density
+        // 2.0.25: 5dp chamfer — the small-tile step of the one
+        // cut scale (buttons/tab tiles 6dp, small tiles 5dp).
         val chamferPx = ctx.dp(5).toFloat()
         val prev = chip.tag as? ChipState
         chip.tag = state
@@ -1483,6 +1755,8 @@ object UiStyle {
         textSize = 13f
         applyHeadingFont(this)
         setPadding(ctx.dp(14), ctx.dp(6), ctx.dp(14), ctx.dp(6))
+        // 2.0.24: settings blocks lift like the other tiles.
+        lift(this, 2, MAGENTA)
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         )
@@ -1493,6 +1767,7 @@ object UiStyle {
         val ctx = block.context
         val borderPx = 1.5f * ctx.resources.displayMetrics.density
         block.text = if (on) "On" else "Off"
+        // 2.0.25: 5dp chamfer — small-tile step of the one cut scale.
         block.background = if (on) {
             ChamferDrawable(MAGENTA, MAGENTA, borderPx, ctx.dp(5).toFloat())
         } else {
@@ -1511,6 +1786,8 @@ object UiStyle {
         textSize = 13f
         applyHeadingFont(this)
         setPadding(ctx.dp(14), ctx.dp(6), ctx.dp(14), ctx.dp(6))
+        // 2.0.24: settings blocks lift like the other tiles.
+        lift(this, 2, MAGENTA)
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { leftMargin = ctx.dp(6) }
@@ -1520,6 +1797,7 @@ object UiStyle {
     fun setChoiceBlock(block: TextView, picked: Boolean) {
         val ctx = block.context
         val borderPx = 1.5f * ctx.resources.displayMetrics.density
+        // 2.0.25: 5dp chamfer — small-tile step of the one cut scale.
         block.background = if (picked) {
             ChamferDrawable(MAGENTA, MAGENTA, borderPx, ctx.dp(5).toFloat())
         } else {
@@ -1545,7 +1823,7 @@ fun TextView.setStatus(kind: UiStyle.Status) {
     setLed(kind)
 }
 
-/** Color only the LED square on a ledStatus line (no-op on plain
+/** Color only the round LED on a ledStatus line (no-op on plain
  *  status lines, which have no compound drawable). */
 fun TextView.setLed(kind: UiStyle.Status) {
     (compoundDrawables[0] as? GradientDrawable)?.setColor(

@@ -101,7 +101,18 @@ class MainActivity : Activity() {
     private val TAB_EXTRAS = 5
     private val TAB_MORE = 6
 
+    companion object {
+        // 2.0.24: theme switch restores the tab (and scroll) the
+        // user was on instead of dumping them back on Home.
+        // Statics survive recreate() (same process) but not process
+        // death — a cold start still opens on Home, as before.
+        var pendingTab = -1
+        var pendingScroll = 0
+    }
+
     private lateinit var statusText: TextView
+    // 2.0.24: Home tools-ready line (fastboot / adb / antumbra).
+    private lateinit var toolsText: TextView
     private lateinit var deviceText: TextView
     private lateinit var deviceCard: LinearLayout
     private lateinit var logText: TextView
@@ -227,6 +238,9 @@ class MainActivity : Activity() {
     private lateinit var adbWirelessInput: EditText
     private lateinit var connectBtn: Button
     private lateinit var disconnectBtn: Button
+    private lateinit var adbPairTargetInput: EditText
+    private lateinit var adbPairCodeInput: EditText
+    private lateinit var pairBtn: Button
     private lateinit var adbSendTextInput: EditText
     private lateinit var sendTextBtn: Button
     private lateinit var homeKeyBtn: Button
@@ -288,6 +302,8 @@ class MainActivity : Activity() {
     private var logLines = 0
     private var followLog = true
     private lateinit var followButton: Button
+    // 2.0.24: log show/hide toggle (SunFlasher-style).
+    private lateinit var logToggleBtn: Button
     private var wakeLock: PowerManager.WakeLock? = null
 
     @Volatile
@@ -548,21 +564,38 @@ class MainActivity : Activity() {
         val statusCard = UiStyle.card(this)
         statusCard.addView(UiStyle.sectionTitle(this, "Status"))
         statusCard.addView(UiStyle.divider(this))
+        // 2.0.24: Home fill — version line + tools-ready line +
+        // in-development note, so the first screen says where
+        // things stand instead of one bare root line.
+        val versionName = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+        } catch (_: Exception) {
+            "?"
+        }
+        statusCard.addView(UiStyle.status(this, "Moto Flasher $versionName"))
+        toolsText = UiStyle.ledStatus(this, "Checking tools…")
+        statusCard.addView(toolsText)
         // 2.0.14: the status line shares a row with the verdict
         // check/X mark (stroked in when an operation finishes).
-        val statusRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val statusRow = UiStyle.row(this)
         statusText = UiStyle.ledStatus(this, "Starting…")
         statusText.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         statusRow.addView(statusText)
         statusMark = UiStyle.CheckMarkView(this)
         statusRow.addView(statusMark)
         statusCard.addView(statusRow)
+        // 2.0.24: plain in-development note (not a dialog).
+        statusCard.addView(UiStyle.body(this, "In development. Some features are partial."))
         homeRoot.addView(statusCard)
 
         section(homeRoot, "Device")
         deviceCard = card
-        card.addView(UiStyle.ghostButton(this, "Refresh") { refreshDevices() })
-        card.addView(UiStyle.ghostButton(this, "Getvar all") { getvarAll() })
+        // 2.0.25: paired row like the rest of the app — two stacked
+        // full-width ghost buttons read pasted-on.
+        val deviceRow = UiStyle.row(this)
+        deviceRow.addView(UiStyle.rowGhostButton(this, "Refresh") { refreshDevices() })
+        deviceRow.addView(UiStyle.rowGhostButton(this, "Getvar all") { getvarAll() })
+        card.addView(deviceRow)
         deviceText = UiStyle.ledStatus(this, "No device")
         card.addView(deviceText)
         // 2.0.15: tap the readout to copy the serial.
@@ -576,6 +609,19 @@ class MainActivity : Activity() {
                 toast("Serial copied")
             }
         }
+
+        // 2.0.24: quick links — jump straight to the main sections.
+        // 2.0.25: 2x2 grid instead of one cramped 4-across row —
+        // bigger targets, cleaner read.
+        section(homeRoot, "Quick links")
+        val quickRow1 = UiStyle.row(this)
+        quickRow1.addView(UiStyle.gridActionButton(this, "Flash") { showTab(TAB_FLASH) })
+        quickRow1.addView(UiStyle.gridActionButton(this, "BROM") { showTab(TAB_BROM) })
+        card.addView(quickRow1)
+        val quickRow2 = UiStyle.row(this)
+        quickRow2.addView(UiStyle.gridActionButton(this, "Val") { showTab(TAB_VAL) })
+        quickRow2.addView(UiStyle.gridActionButton(this, "ADB") { showTab(TAB_ADB) })
+        card.addView(quickRow2)
 
         section(flashRoot, "Flash one partition")
         partInput = UiStyle.input(this, "partition name")
@@ -601,7 +647,7 @@ class MainActivity : Activity() {
         // A/B partition names in the flash commands; the checkbox labels
         // below update to show the partition that will actually be flashed.
         card.addView(UiStyle.body(this, "Target slot for A/B partitions. Active is the phone's current slot."))
-        slotRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        slotRow = UiStyle.row(this)
         card.addView(slotRow)
         refreshSlotRow()
         card.addView(UiStyle.actionButton(this, "Pick folder") { pickFolder() })
@@ -712,7 +758,7 @@ class MainActivity : Activity() {
         card.addView(valStatusText)
         // 2.0.13: the flow readout is a row of step chips now —
         // done steps are solid accent, the active step pulses.
-        val flowRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val flowRow = UiStyle.row(this)
         for (label in listOf("Pull", "Analyze", "Patch", "Flash", "Unlock", "Verify")) {
             val chip = UiStyle.stepChip(this, label)
             valChips.add(chip)
@@ -723,13 +769,16 @@ class MainActivity : Activity() {
         // 2.0.15: the pull runs `adb shell su -c dd` on the target,
         // so the target Moto must be temp-rooted.
         card.addView(UiStyle.body(this, "Pulling the LK needs temp root on the Moto you're pulling from."))
+        // 2.0.24: group labels so the long Val card scans in blocks
+        // (Patch / Unlock key / LK file / Flash patched LK).
+        card.addView(UiStyle.subTitle(this, "Patch"))
         valPresetInput = UiStyle.input(this, "preset", "unlock-serial")
         card.addView(valPresetInput)
         // 2.0.10: FRP presets as taps that fill the preset box.
         // frp-skip patches the FRP check out. frp-compare sets what the
         // FRP check compares against (value in the box below, default 1).
         card.addView(UiStyle.body(this, "FRP presets. Tap one to fill the preset box."))
-        val frpRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val frpRow = UiStyle.row(this)
         frpRow.addView(UiStyle.rowButton(this, "frp-skip") {
             valPresetInput.setText("frp-skip")
             logLine("Val preset set to frp-skip (FRP check patched out)")
@@ -746,6 +795,7 @@ class MainActivity : Activity() {
         card.addView(UiStyle.actionButton(this, "Analyze + patch") { runValPatch() })
         // 2.0.16: patched outputs publish to Download/MotoFlasher/val/.
         card.addView(UiStyle.body(this, "Patched LK saves to Download/MotoFlasher/val/"))
+        card.addView(UiStyle.subTitle(this, "Unlock key"))
         valSerialInput = UiStyle.input(this, "device serial")
         card.addView(valSerialInput)
         card.addView(UiStyle.actionButton(this, "Get serial") { getValSerial() })
@@ -753,22 +803,32 @@ class MainActivity : Activity() {
         card.addView(valKeyText)
         card.addView(UiStyle.actionButton(this, "Generate key") { runValKeygen() })
         card.addView(UiStyle.body(this, "Flash the patched LK below. The key goes to the unlock box. If unlock fails, type the key from a PC."))
-        card.addView(UiStyle.actionButton(this, "Pick LK file") { pickFile(REQ_LK_FILE) })
-        card.addView(UiStyle.actionButton(this, "Analyze LK file") { analyzeLkFile() })
+        // 2.0.24: paired rows instead of a stack of full-width
+        // buttons — same handlers, tighter card.
+        card.addView(UiStyle.subTitle(this, "LK file"))
+        val lkFileRow = UiStyle.row(this)
+        lkFileRow.addView(UiStyle.rowActionButton(this, "Pick LK file") { pickFile(REQ_LK_FILE) })
+        lkFileRow.addView(UiStyle.rowActionButton(this, "Analyze LK file") { analyzeLkFile() })
+        card.addView(lkFileRow)
         // 2.0.19: standalone CERT1/CERT2 verifier (verify_mtk_image.py port) —
         // pick any signed .img and get the full check in the log.
-        card.addView(UiStyle.actionButton(this, "Verify image") { pickFile(REQ_VAL_VERIFY) })
-        card.addView(UiStyle.actionButton(this, "Extract lk payload") { extractLkPayload() })
+        val lkToolRow = UiStyle.row(this)
+        lkToolRow.addView(UiStyle.rowActionButton(this, "Verify image") { pickFile(REQ_VAL_VERIFY) })
+        lkToolRow.addView(UiStyle.rowActionButton(this, "Extract lk payload") { extractLkPayload() })
+        card.addView(lkToolRow)
         lkPartInput = UiStyle.input(this, "partition to extract")
         card.addView(lkPartInput)
         card.addView(UiStyle.actionButton(this, "Extract partition") {
             extractLkPartition(lkPartInput.text.toString().trim())
         })
-        card.addView(UiStyle.actionButton(this, "Flash LK to lk") { valFlashLk("lk") })
+        card.addView(UiStyle.subTitle(this, "Flash patched LK"))
+        val lkFlashRow = UiStyle.row(this)
+        lkFlashRow.addView(UiStyle.gridActionButton(this, "Flash LK to lk") { valFlashLk("lk") })
         // 2.0.14: explicit lk_a too — some devices have no bare "lk"
         // partition, only the _a/_b pair.
-        card.addView(UiStyle.actionButton(this, "Flash LK to lk_a") { valFlashLk("lk_a") })
-        card.addView(UiStyle.actionButton(this, "Flash LK to lk_b") { valFlashLk("lk_b") })
+        lkFlashRow.addView(UiStyle.gridActionButton(this, "Flash LK to lk_a") { valFlashLk("lk_a") })
+        lkFlashRow.addView(UiStyle.gridActionButton(this, "Flash LK to lk_b") { valFlashLk("lk_b") })
+        card.addView(lkFlashRow)
 
         // BROM / Penumbra (2.0.0). The whole section lives in
         // BromUi — this activity only hands it the host callbacks it needs
@@ -813,17 +873,17 @@ class MainActivity : Activity() {
         card.addView(adbRunBtn)
         adbShellBtn = UiStyle.actionButton(this, "Run as shell command") { runAdbShell() }
         card.addView(adbShellBtn)
-        val adbPresetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val adbPresetRow = UiStyle.row(this)
         adbPresetRow.addView(UiStyle.rowButton(this, "Devices") { adbRun(listOf("devices"), "Devices") })
         // 2.0.18: the reboot menu is confirm-gated (every target
         // asks first) and gains Sideload + EDL.
         adbPresetRow.addView(UiStyle.rowButton(this, "Reboot") { adbRebootConfirm("system", listOf("reboot")) })
         card.addView(adbPresetRow)
-        val adbPresetRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val adbPresetRow2 = UiStyle.row(this)
         adbPresetRow2.addView(UiStyle.rowButton(this, "Reboot bootloader") { adbRebootConfirm("bootloader", listOf("reboot", "bootloader")) })
         adbPresetRow2.addView(UiStyle.rowButton(this, "Reboot recovery") { adbRebootConfirm("recovery", listOf("reboot", "recovery")) })
         card.addView(adbPresetRow2)
-        val adbPresetRow3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val adbPresetRow3 = UiStyle.row(this)
         adbPresetRow3.addView(UiStyle.rowButton(this, "Reboot sideload") { adbRebootConfirm("sideload", listOf("reboot", "sideload")) })
         adbPresetRow3.addView(UiStyle.rowButton(this, "Reboot EDL") { adbRebootConfirm("EDL", listOf("reboot", "edl")) })
         card.addView(adbPresetRow3)
@@ -848,13 +908,12 @@ class MainActivity : Activity() {
         card.addView(UiStyle.body(this, "Streams the device log into the log (More tab). Buffer is cleared on start."))
         logcatFilterInput = UiStyle.input(this, "Logcat filter (optional)")
         card.addView(logcatFilterInput)
-        val logcatRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val logcatRow = UiStyle.row(this)
         logcatStartBtn = UiStyle.rowActionButton(this, "Start logcat") { startLogcat() }
         logcatRow.addView(logcatStartBtn)
         logcatRow.addView(UiStyle.rowDangerButton(this, "Stop") { stopLogcat() })
         card.addView(logcatRow)
-        val logcatRecRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val logcatRecRow = UiStyle.row(this).apply {
             gravity = Gravity.CENTER_VERTICAL
         }
         logcatRecDot = recDot()
@@ -870,13 +929,12 @@ class MainActivity : Activity() {
         section(adbRoot, "Screenshot + record")
         screenshotBtn = UiStyle.actionButton(this, "Screenshot") { takeScreenshot() }
         card.addView(screenshotBtn)
-        val recordRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val recordRow = UiStyle.row(this)
         recordStartBtn = UiStyle.rowActionButton(this, "Start record") { startRecord() }
         recordRow.addView(recordStartBtn)
         recordRow.addView(UiStyle.rowDangerButton(this, "Stop") { stopRecord() })
         card.addView(recordRow)
-        val recordRecRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val recordRecRow = UiStyle.row(this).apply {
             gravity = Gravity.CENTER_VERTICAL
         }
         recordRecDot = recDot()
@@ -915,7 +973,7 @@ class MainActivity : Activity() {
         card.addView(appListBtn)
         adbPkgInput = UiStyle.input(this, "package name, e.g. com.example.app")
         card.addView(adbPkgInput)
-        val appActionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val appActionRow = UiStyle.row(this)
         uninstallBtn = UiStyle.rowDangerButton(this, "Uninstall") { appUninstall() }
         appActionRow.addView(uninstallBtn)
         clearBtn = UiStyle.rowButton(this, "Clear data") { appClear() }
@@ -925,15 +983,27 @@ class MainActivity : Activity() {
         section(adbRoot, "Wireless")
         adbWirelessInput = UiStyle.input(this, "IP:port, e.g. 192.168.1.50:5555")
         card.addView(adbWirelessInput)
-        val wirelessRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val wirelessRow = UiStyle.row(this)
         connectBtn = UiStyle.rowActionButton(this, "Connect") { wirelessConnect() }
         wirelessRow.addView(connectBtn)
         disconnectBtn = UiStyle.rowButton(this, "Disconnect") { wirelessDisconnect() }
         wirelessRow.addView(disconnectBtn)
         card.addView(wirelessRow)
+        // 2.0.26: Wireless debugging pairing. The target phone shows
+        // the pairing IP:port and 6-digit code under Developer
+        // options, Wireless debugging, Pair device with pairing
+        // code. Pair first, then Connect above works as before.
+        adbPairTargetInput = UiStyle.input(this, "Pairing IP:port, e.g. 192.168.1.50:37123")
+        card.addView(adbPairTargetInput)
+        adbPairCodeInput = UiStyle.input(this, "6-digit pairing code")
+        card.addView(adbPairCodeInput)
+        val pairRow = UiStyle.row(this)
+        pairBtn = UiStyle.rowActionButton(this, "Pair") { wirelessPair() }
+        pairRow.addView(pairBtn)
+        card.addView(pairRow)
 
         section(adbRoot, "Remote keys")
-        val keyRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val keyRow1 = UiStyle.row(this)
         homeKeyBtn = UiStyle.gridButton(this, "Home") { remoteKey(3, "Home", homeKeyBtn) }
         keyRow1.addView(homeKeyBtn)
         backKeyBtn = UiStyle.gridButton(this, "Back") { remoteKey(4, "Back", backKeyBtn) }
@@ -941,7 +1011,7 @@ class MainActivity : Activity() {
         powerKeyBtn = UiStyle.gridButton(this, "Power") { remoteKey(26, "Power", powerKeyBtn) }
         keyRow1.addView(powerKeyBtn)
         card.addView(keyRow1)
-        val keyRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val keyRow2 = UiStyle.row(this)
         volUpBtn = UiStyle.gridButton(this, "Vol+") { remoteKey(24, "Vol+", volUpBtn) }
         keyRow2.addView(volUpBtn)
         volDownBtn = UiStyle.gridButton(this, "Vol-") { remoteKey(25, "Vol-", volDownBtn) }
@@ -963,17 +1033,17 @@ class MainActivity : Activity() {
         // 2.0.8: LK-derived presets — tap to fill the box, then Run.
         // The full runnable list is on the Extras tab.
         card.addView(UiStyle.body(this, "Tap a preset to fill the box, then Run."))
-        val rawRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val rawRow1 = UiStyle.row(this)
         rawRow1.addView(UiStyle.gridButton(this, "erase …") { rawInput.setText("erase ") })
         rawRow1.addView(UiStyle.gridButton(this, "getvar all") { rawInput.setText("getvar all") })
         rawRow1.addView(UiStyle.gridButton(this, "reboot") { rawInput.setText("reboot") })
         card.addView(rawRow1)
-        val rawRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val rawRow2 = UiStyle.row(this)
         rawRow2.addView(UiStyle.gridButton(this, "reboot bootloader") { rawInput.setText("reboot bootloader") })
         rawRow2.addView(UiStyle.gridButton(this, "reboot recovery") { rawInput.setText("reboot recovery") })
         rawRow2.addView(UiStyle.gridButton(this, "continue") { rawInput.setText("continue") })
         card.addView(rawRow2)
-        val rawRow3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val rawRow3 = UiStyle.row(this)
         rawRow3.addView(UiStyle.gridButton(this, "set_active a") { rawInput.setText("set_active a") })
         rawRow3.addView(UiStyle.gridButton(this, "set_active b") { rawInput.setText("set_active b") })
         rawRow3.addView(UiStyle.gridButton(this, "oem hwid") { rawInput.setText("oem hwid") })
@@ -1039,7 +1109,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val logRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val logRow = UiStyle.row(this)
         logRow.addView(UiStyle.rowButton(this, "Copy log") {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("moto-flasher-log", logBufFull.toString()))
@@ -1062,8 +1132,19 @@ class MainActivity : Activity() {
         card.addView(logRow)
         // 2.0.13: save the full log to Download/MotoFlasher/logs/
         // (same publish path as the Val outputs).
-        val logRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        // 2.0.24: show/hide toggle for the log box (SunFlasher has
+        // one; Kyle asked for it here). Copy/Clear stay in the row
+        // above. Hiding only collapses the view — the buffer keeps
+        // every line, and revealLog() unhides it.
+        val logRow2 = UiStyle.row(this)
         logRow2.addView(UiStyle.rowButton(this, "Save log") { saveLog() })
+        logToggleBtn = UiStyle.rowButton(this, "Hide log") {
+            val hide = logScroll.visibility == View.VISIBLE
+            logScroll.visibility = if (hide) View.GONE else View.VISIBLE
+            logToggleBtn.text = if (hide) "Show log" else "Hide log"
+            if (!hide && followLog) scrollLogToBottom()
+        }
+        logRow2.addView(logToggleBtn)
         card.addView(logRow2)
         logCard = card
 
@@ -1084,7 +1165,7 @@ class MainActivity : Activity() {
         // wrap at spaces only. Long OEM names (MRDUMP_FALLOCATE etc.)
         // fit on one line now instead of breaking mid-word and clipping.
         fun extrasRow(first: Pair<String, () -> Unit>, second: Pair<String, () -> Unit>?) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val row = UiStyle.row(this)
             row.addView(UiStyle.gridButton(this, first.first, first.second))
             if (second != null) row.addView(UiStyle.gridButton(this, second.first, second.second))
             card.addView(row)
@@ -1150,7 +1231,7 @@ class MainActivity : Activity() {
         // 2.0.17: themeButton (10sp, single-line) — the old 15sp row
         // buttons wrapped the labels mid-word ("BLOO DLIN E").
         for (chunk in UiStyle.THEMES.chunked(4)) {
-            val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val themeRow = UiStyle.row(this)
             for (name in chunk) {
                 val label = name.replaceFirstChar { it.uppercase() }
                 val btn = UiStyle.themeButton(this, label, name == curTheme) { setTheme(name) }
@@ -1164,8 +1245,7 @@ class MainActivity : Activity() {
         // solid (on) / dim (off) block, same language as the chips.
         section(moreRoot, "Settings")
         fun toggleRow(label: String, initial: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
+            val row = UiStyle.row(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(4), 0, dp(4))
             }
@@ -1197,8 +1277,7 @@ class MainActivity : Activity() {
             logLine("Verbose log ${if (on) "ON" else "OFF"}")
         })
         // Log text size: S / M / L, applied live to the log view.
-        val sizeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val sizeRow = UiStyle.row(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(4), 0, dp(4))
         }
@@ -1256,6 +1335,21 @@ class MainActivity : Activity() {
         aboutCard.addView(UiStyle.body(this, "liblk by R0rt1z2. Val Protocol by Maikyxd."))
         moreRoot.addView(aboutCard)
 
+        // 2.0.24: theme-switch restore — land back on the tab (and
+        // scroll spot) the user was on before recreate().
+        if (pendingTab >= 0) {
+            val restoreTab = pendingTab
+            val restoreScroll = pendingScroll
+            pendingTab = -1
+            pendingScroll = 0
+            if (restoreTab != TAB_HOME) {
+                showTab(restoreTab)
+                if (restoreScroll > 0) {
+                    tabScrolls[restoreTab].post { tabScrolls[restoreTab].scrollTo(0, restoreScroll) }
+                }
+            }
+        }
+
         // Startup checks on a background thread. 2.0.13: the STATUS
         // card shows the root line only (Kyle's order) — binary
         // install failures still go to the log so nothing is hidden.
@@ -1270,6 +1364,12 @@ class MainActivity : Activity() {
             runOnUiThread {
                 statusText.text = "Root: ${if (rootOk) "YES" else "NO"}"
                 statusText.setLed(if (rootOk) UiStyle.Status.OK else UiStyle.Status.FAIL)
+                // 2.0.24: tools-ready line on Home.
+                val toolsOk = installErr == null && adbErr == null && antumbraErr == null
+                toolsText.text = "fastboot ${if (installErr == null) "ready" else "FAILED"} · " +
+                    "adb ${if (adbErr == null) "ready" else "FAILED"} · " +
+                    "antumbra ${if (antumbraErr == null) "ready" else "FAILED"}"
+                toolsText.setLed(if (toolsOk) UiStyle.Status.OK else UiStyle.Status.FAIL)
                 if (!rootOk) toast("No root. Flashing needs root.")
             }
         }.start()
@@ -1456,6 +1556,12 @@ class MainActivity : Activity() {
     // at run start, not per line.
     private fun revealLog() {
         runOnUiThread {
+            // 2.0.24: unhide the log box if the show/hide toggle
+            // collapsed it — a run starting means the log matters.
+            if (::logScroll.isInitialized && logScroll.visibility != View.VISIBLE) {
+                logScroll.visibility = View.VISIBLE
+                if (::logToggleBtn.isInitialized) logToggleBtn.text = "Hide log"
+            }
             showTab(TAB_MORE)
             moreScroll.post { moreScroll.scrollTo(0, logCard.top) }
         }
@@ -2095,7 +2201,15 @@ class MainActivity : Activity() {
                 return@Thread
             }
             logLine("+ verify_mtk_image $name")
-            val result = ValVerify.verify(bytes, all = true)
+            // 2.0.25: wrapped — a verifier throw on a malformed
+            // image used to force-close the app from this thread.
+            val result = try {
+                ValVerify.verify(bytes, all = true)
+            } catch (e: Exception) {
+                logLine("ERROR verifying $name: ${e.message}")
+                runOnUiThread { toast("Verify failed — see log") }
+                return@Thread
+            }
             for (line in result.lines) logLine("VERIFY: $line")
             runOnUiThread {
                 toast(if (result.valid) "Verify: $name VALID" else "Verify: $name INVALID — see log")
@@ -2414,8 +2528,13 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 2.0.8: save the picked theme and rebuild the UI with it. */
+    /** 2.0.8: save the picked theme and rebuild the UI with it.
+     *  2.0.24: remember the current tab + scroll first, so the
+     *  rebuild lands back where the user was (Kyle: picking a
+     *  theme used to kick him back to Home). */
     private fun setTheme(name: String) {
+        pendingTab = currentTab
+        pendingScroll = tabScrolls.getOrNull(currentTab)?.scrollY ?: 0
         getSharedPreferences("motoflasher", Context.MODE_PRIVATE).edit().putString("theme", name).apply()
         UiStyle.applyTheme(name)
         recreate()
@@ -2653,8 +2772,16 @@ class MainActivity : Activity() {
     private fun analyzeLkFile() {
         val uri = lkFileUri ?: run { toast("Pick an LK file first"); return }
         Thread {
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: run { logLine("ERROR: could not read ${lkFileName}"); return@Thread }
+            // 2.0.25: same crash class as the flash buttons — an
+            // unreadable picked file (permission lost, file moved)
+            // threw out of this thread and force-closed the app.
+            val bytes = try {
+                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (e: Exception) {
+                logLine("ERROR reading ${lkFileName}: ${e.message}")
+                runOnUiThread { toast("Could not read the LK file — see log") }
+                return@Thread
+            } ?: run { logLine("ERROR: could not read ${lkFileName}"); return@Thread }
             analyzeLkBytes(bytes, lkFileName ?: "lk.img")
         }.start()
     }
@@ -2830,10 +2957,12 @@ class MainActivity : Activity() {
                     runOnUiThread { toast("Verify FAILED — see log") }
                 }
                 // Publish the finished files to Downloads so Kyle can find
-                // them in the Files app. The flow file for flashing must
-                // point at the PUBLISHED lk.<preset>.img; if publishing
-                // failed, it falls back to the private copy and the log
-                // says so loudly.
+                // them in the Files app. 2.0.29: the flow file for
+                // flashing is ALWAYS the app-private copy in filesDir/val
+                // — never the published Download copy. When publishing
+                // fell back to root cp, that copy is root-owned and the
+                // app cannot read it back (EACCES on the flash buttons,
+                // on-device 2026-12-06).
                 val publishedPatched = BromDownloads.publish(this, outFile, "val", outName) { logLine(it) }
                 val publishedBin = BromDownloads.publish(this, patchedBin, "val", "lk.patched.bin") { logLine(it) }
                 if (publishedBin == null) {
@@ -2849,12 +2978,12 @@ class MainActivity : Activity() {
                 } else {
                     logLine("DOWNLOADS WARNING: no analysis dir at ${analysisDir.absolutePath} — no analysis zip published")
                 }
+                // 2.0.29: flash buttons read the private copy (see above).
+                valFlowFile = outFile
                 if (publishedPatched != null) {
-                    logLine("Val finished files published to Download/MotoFlasher/val/: $outName, lk.patched.bin, analysis-$preset.zip")
-                    valFlowFile = publishedPatched
+                    logLine("Val finished files published to Download/MotoFlasher/val/: $outName, lk.patched.bin, analysis-$preset.zip (flash buttons use the private copy at ${outFile.absolutePath})")
                 } else {
-                    logLine("DOWNLOADS WARNING: $outName could not be published to Download/MotoFlasher/val/ — flow file falls back to the private copy at ${outFile.absolutePath}")
-                    valFlowFile = outFile
+                    logLine("DOWNLOADS WARNING: $outName could not be published to Download/MotoFlasher/val/ — private copy is at ${outFile.absolutePath}")
                 }
                 valPatched = true
                 // 2.0.12: PC final block.
@@ -2965,18 +3094,25 @@ class MainActivity : Activity() {
         val part = image.partitions.firstOrNull { it.name == name }
             ?: run { toast("No '$name' partition in this container"); return }
         Thread {
-            val outDir = File(cacheDir, "lk-extract")
-            outDir.mkdirs()
-            val out = File(outDir, outName)
-            out.writeBytes(part.data)
-            val sha = Fastboot.sha256(out)
-            val published = BromDownloads.publish(this, out, "lk", outName) { logLine(it) }
-            if (published != null) {
-                logLine("$name extracted: ${published.absolutePath} (${published.length()} bytes, sha256=$sha)")
-                runOnUiThread { toast("$name saved: ${published.name}") }
-            } else {
-                logLine("$name extracted but could not publish to Download/MotoFlasher/lk/ — private copy at ${out.absolutePath} (${out.length()} bytes, sha256=$sha)")
-                runOnUiThread { toast("$name extracted, but saving to Downloads failed — see log") }
+            // 2.0.25: wrapped — a write/hash failure here used to
+            // force-close the app from the background thread.
+            try {
+                val outDir = File(cacheDir, "lk-extract")
+                outDir.mkdirs()
+                val out = File(outDir, outName)
+                out.writeBytes(part.data)
+                val sha = Fastboot.sha256(out)
+                val published = BromDownloads.publish(this, out, "lk", outName) { logLine(it) }
+                if (published != null) {
+                    logLine("$name extracted: ${published.absolutePath} (${published.length()} bytes, sha256=$sha)")
+                    runOnUiThread { toast("$name saved: ${published.name}") }
+                } else {
+                    logLine("$name extracted but could not publish to Download/MotoFlasher/lk/ — private copy at ${out.absolutePath} (${out.length()} bytes, sha256=$sha)")
+                    runOnUiThread { toast("$name extracted, but saving to Downloads failed — see log") }
+                }
+            } catch (e: Exception) {
+                logLine("ERROR extracting $name: ${e.message}")
+                runOnUiThread { toast("Extract failed — see log") }
             }
         }.start()
     }
@@ -2987,41 +3123,77 @@ class MainActivity : Activity() {
 
     /** Flash the flow's container (the analyzed LK) to lk, lk_a, or
      *  lk_b. Falls back to the picked file when nothing was
-     *  pulled/analyzed. */
+     *  pulled/analyzed.
+     *  2.0.25: crash-proofed. The flow-file branch used to hash the
+     *  file on the UI thread with no try/catch — an unreadable flow
+     *  file (moved, cleaned cache, lost permission) threw straight
+     *  out of the click handler and force-closed the app. Hashing
+     *  now runs on the background thread inside a catch, and every
+     *  failure lands in the log + a plain toast, never a crash.
+     *  2.0.29: the flow file is the app-private copy (filesDir/val
+     *  for patched images), never the published Download copy —
+     *  a root-cp-published copy is root-owned and unreadable to
+     *  the app (EACCES, on-device 2026-12-06). The actual source
+     *  path is logged before hashing. */
     private fun valFlashLk(target: String) {
         if (target !in listOf("lk", "lk_a", "lk_b")) return
         if (!writeGate()) return
         val flowFile = valFlowFile
         if (flowFile != null && flowFile.exists()) {
-            val sha = Fastboot.sha256(flowFile)
-            runOnUiThread {
-                confirm(
-                    "Flash LK to $target?",
-                    "Command: fastboot flash $target ${flowFile.name}\n" +
-                        "Source: the analyzed container (${lkImage?.partitions?.size ?: 0} partitions)\n" +
-                        "Size: ${flowFile.length()} bytes\nSHA-256: $sha\n\n" +
-                        "The LK is the bootloader. A bad flash bricks the phone until BROM recovery. Only flash an LK built for this phone.",
-                // 2.0.12: the buttons encode the slot explicitly
-                // (lk / lk_a / lk_b) — the picker must not second-guess them.
-                ) { runFlashSteps(listOf(Triple("flash", target, flowFile)), applySlot = false) }
+            // 2.0.29: flash from the app-private copy when one exists
+            // with the same name (filesDir/val — where runValPatch
+            // builds it). A published Download copy can be root-owned
+            // after a root-cp publish and unreadable to the app
+            // (EACCES, on-device 2026-12-06).
+            val privateCopy = File(File(filesDir, "val"), flowFile.name)
+            val source = if (privateCopy.exists() && privateCopy.absolutePath != flowFile.absolutePath) {
+                privateCopy
+            } else {
+                flowFile
             }
+            Thread {
+                logLine("Val flash source: ${source.absolutePath} (${source.length()} bytes)")
+                val sha = try {
+                    Fastboot.sha256(source)
+                } catch (e: Exception) {
+                    logLine("ERROR reading ${source.name} at ${source.absolutePath}: ${e.message}")
+                    runOnUiThread { toast("Could not read the LK file — see log") }
+                    return@Thread
+                }
+                runOnUiThread {
+                    confirm(
+                        "Flash LK to $target?",
+                        "Command: fastboot flash $target ${source.name}\n" +
+                            "Source: ${source.absolutePath} (${lkImage?.partitions?.size ?: 0} partitions)\n" +
+                            "Size: ${source.length()} bytes\nSHA-256: $sha\n\n" +
+                            "The LK is the bootloader. A bad flash bricks the phone until BROM recovery. Only flash an LK built for this phone.",
+                    // 2.0.12: the buttons encode the slot explicitly
+                    // (lk / lk_a / lk_b) — the picker must not second-guess them.
+                    ) { runFlashSteps(listOf(Triple("flash", target, source)), applySlot = false) }
+                }
+            }.start()
             return
         }
         val uri = lkFileUri ?: run { toast("Pick or pull an LK file first"); return }
         Thread {
-            val staged = stageFile(uri, lkFileName ?: "lk.img") ?: run {
-                runOnUiThread { toast("Could not copy the LK file") }
-                return@Thread
-            }
-            val (file, sha) = staged
-            runOnUiThread {
-                confirm(
-                    "Flash LK to $target?",
-                    "Command: fastboot flash $target ${file.name}\n" +
-                        "Size: ${file.length()} bytes\nSHA-256: $sha\n\n" +
-                        "The LK is the bootloader. A bad flash bricks the phone until BROM recovery. Only flash an LK built for this phone.",
-                // 2.0.12: explicit lk / lk_a / lk_b buttons — picker bypassed.
-                ) { runFlashSteps(listOf(Triple("flash", target, file)), applySlot = false) }
+            try {
+                val staged = stageFile(uri, lkFileName ?: "lk.img") ?: run {
+                    runOnUiThread { toast("Could not copy the LK file") }
+                    return@Thread
+                }
+                val (file, sha) = staged
+                runOnUiThread {
+                    confirm(
+                        "Flash LK to $target?",
+                        "Command: fastboot flash $target ${file.name}\n" +
+                            "Size: ${file.length()} bytes\nSHA-256: $sha\n\n" +
+                            "The LK is the bootloader. A bad flash bricks the phone until BROM recovery. Only flash an LK built for this phone.",
+                    // 2.0.12: explicit lk / lk_a / lk_b buttons — picker bypassed.
+                    ) { runFlashSteps(listOf(Triple("flash", target, file)), applySlot = false) }
+                }
+            } catch (e: Exception) {
+                logLine("ERROR preparing LK flash: ${e.message}")
+                runOnUiThread { toast("Could not prepare the LK file — see log") }
             }
         }.start()
     }
@@ -3646,6 +3818,28 @@ class MainActivity : Activity() {
         adbRun(listOf("disconnect"), "disconnect", disconnectBtn)
     }
 
+    // 2.0.26: `adb pair <ip:port> <code>` for Wireless debugging.
+    // adbRun logs the command, every output line, and the exit code,
+    // so a paired / failed result reads plainly in the log. After a
+    // good pair, Connect above works as before.
+    private fun wirelessPair() {
+        val target = adbPairTargetInput.text.toString().trim()
+        val m = Regex("""^([A-Za-z0-9.\-]+):(\d{1,5})$""").find(target)
+        val port = m?.groupValues?.getOrNull(2)?.toIntOrNull()
+        if (m == null || port == null || port !in 1..65535) {
+            toast("Type the pairing IP:port first, e.g. 192.168.1.50:37123")
+            logLine("Wireless pair: bad target '$target' (want host:port)")
+            return
+        }
+        val code = adbPairCodeInput.text.toString().trim()
+        if (!Regex("""^\d{6}$""").matches(code)) {
+            toast("Type the 6-digit pairing code")
+            logLine("Wireless pair: bad code (want 6 digits)")
+            return
+        }
+        adbRun(listOf("pair", target, code), "pair $target", pairBtn)
+    }
+
     private fun remoteKey(code: Int, label: String, btn: View) {
         adbRun(listOf("shell", "input", "keyevent", code.toString()), "key $label", btn)
     }
@@ -3677,26 +3871,34 @@ class MainActivity : Activity() {
         logLine("Pull $part")
         opStarted()
         Thread {
-            val localFile = pullPartitionBlocking(part)
-            if (localFile == null) {
-                // 2.0.22: name the real cause (no su / partition
-                // missing / dd denied) instead of the old generic line.
-                logLine("FAILED: could not pull $part off the target — ${lastPullError ?: "see the full output in the log above"}")
+            // 2.0.25: wrapped — a hash/read failure here used to
+            // force-close the app and leave the op counter stuck.
+            try {
+                val localFile = pullPartitionBlocking(part)
+                if (localFile == null) {
+                    // 2.0.22: name the real cause (no su / partition
+                    // missing / dd denied) instead of the old generic line.
+                    logLine("FAILED: could not pull $part off the target — ${lastPullError ?: "see the full output in the log above"}")
+                    runOnUiThread { toast("Pull failed — see log") }
+                    opFinished(false)
+                    return@Thread
+                }
+                val sha = Fastboot.sha256(localFile)
+                logLine("Pulled $part: ${localFile.length()} bytes sha256=$sha")
+                runOnUiThread { toast("Pulled $part (${localFile.length()} bytes)") }
+                // A pulled LK feeds straight into the flow: liblk parses it and
+                // the parsed container becomes the shared object the patch and
+                // repack steps consume — no separate "pick file" needed.
+                if (part == "lk" || part == "lk_a" || part == "lk_b") {
+                    valFlowFile = localFile
+                    analyzeLkBytes(localFile.readBytes(), localFile.name)
+                }
+                opFinished(true)
+            } catch (e: Exception) {
+                logLine("ERROR pulling $part: ${e.message}")
                 runOnUiThread { toast("Pull failed — see log") }
                 opFinished(false)
-                return@Thread
             }
-            val sha = Fastboot.sha256(localFile)
-            logLine("Pulled $part: ${localFile.length()} bytes sha256=$sha")
-            runOnUiThread { toast("Pulled $part (${localFile.length()} bytes)") }
-            // A pulled LK feeds straight into the flow: liblk parses it and
-            // the parsed container becomes the shared object the patch and
-            // repack steps consume — no separate "pick file" needed.
-            if (part == "lk" || part == "lk_a" || part == "lk_b") {
-                valFlowFile = localFile
-                analyzeLkBytes(localFile.readBytes(), localFile.name)
-            }
-            opFinished(true)
         }.start()
     }
 
@@ -4175,8 +4377,11 @@ class MainActivity : Activity() {
     private fun runFlashSteps(steps: List<Triple<String, String, File>>, applySlot: Boolean = true) {
         if (!writeGate()) return
         Thread {
-            acquireWake()
+            // 2.0.25: the wake lock and the whole run sit inside one
+            // catch — an uncaught exception on this thread used to
+            // force-close the app mid-flash with nothing in the log.
             try {
+                acquireWake()
                 for ((op, part, file) in steps) {
                     val effPart = if (applySlot && op == "flash") slotPartition(part) else part
                     if (effPart != part) logLine("slot ${slotLabel()}: $part becomes $effPart")
@@ -4231,6 +4436,9 @@ class MainActivity : Activity() {
                     logLine("OK: $op $effPart")
                 }
                 runOnUiThread { toast("Flash done") }
+            } catch (e: Exception) {
+                logLine("ERROR during flash: ${e.message}")
+                runOnUiThread { toast("Flash failed — see log") }
             } finally {
                 releaseWake()
             }

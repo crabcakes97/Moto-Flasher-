@@ -101,6 +101,11 @@ data class ScatterPlan(
     // storage type instead of refusing on a label mismatch.
     val gptEntriesByStorage: Map<String, List<GptScatterEntry>> = emptyMap(),
     val gptEntries: List<GptScatterEntry>,
+    // 2.0.26: name of the scatter file this plan was built from,
+    // logged in the plan and run headers. Any scatter XML in the
+    // folder is accepted (see findScatterFile); this says which one
+    // was picked.
+    val scatterFileName: String = "",
 )
 
 sealed class ScatterPlanResult {
@@ -120,12 +125,33 @@ object BromScatter {
     const val PGPT_NOTE = "Primary GPT: built from the scatter in the app, written only when the Write GPT box is checked, verified by read-back."
 
     // The scatter file inside a blankflash package folder. The Nevada
-    // package names it MT6835_Android_scatter_blankflash.xml; match any
-    // file ending in _scatter_blankflash.xml.
+    // package names it MT6835_Android_scatter_blankflash.xml, but a
+    // folder is never refused for the scatter filename alone
+    // (2.0.26): prefer *_scatter_blankflash.xml, then any
+    // *scatter*.xml, then any .xml that parses as a scatter (has
+    // partition_index entries). Sorted by name so the pick is stable.
     fun findScatterFile(packageDir: File): File? {
         if (!packageDir.isDirectory) return null
-        return packageDir.listFiles()
-            ?.firstOrNull { it.isFile && it.name.endsWith("_scatter_blankflash.xml") }
+        val files = packageDir.listFiles()
+            ?.filter { it.isFile && it.name.lowercase().endsWith(".xml") }
+            ?.sortedBy { it.name.lowercase() }
+            ?: return null
+        files.firstOrNull { it.name.lowercase().endsWith("_scatter_blankflash.xml") }?.let { return it }
+        files.firstOrNull { it.name.lowercase().contains("scatter") }?.let { return it }
+        return files.firstOrNull { parsesAsScatter(it) }
+    }
+
+    // True when the file parses as XML with at least one
+    // partition_index element (the scatter shape). Parse errors are
+    // a plain "no", never an exception to the caller.
+    private fun parsesAsScatter(file: File): Boolean {
+        return try {
+            val factory = DocumentBuilderFactory.newInstance()
+            val doc = factory.newDocumentBuilder().parse(file)
+            doc.getElementsByTagName("partition_index").length > 0
+        } catch (_: Exception) {
+            false
+        }
     }
 
     // Mirror of parse_blankflash_scatter (ctk_mtk_flash_ui.py:394): the
@@ -289,7 +315,7 @@ object BromScatter {
     // BromConstants.BLANKFLASH_ORDER in scatter order.
     fun buildPlan(packageDir: File): ScatterPlanResult {
         val scatterFile = findScatterFile(packageDir)
-            ?: return ScatterPlanResult.Fail("No *_scatter_blankflash.xml in ${packageDir.path}")
+            ?: return ScatterPlanResult.Fail("No scatter XML in ${packageDir.path} (looked for *_scatter_blankflash.xml, then any *scatter*.xml, then any .xml that parses as a scatter)")
         val parsed: List<Pair<String, String>>
         val details: Map<String, ScatterDetail>
         val detailsByStorage: Map<String, Map<String, ScatterDetail>>
@@ -375,6 +401,7 @@ object BromScatter {
                 } catch (e: Exception) {
                     return ScatterPlanResult.Fail("Could not read GPT entries from ${scatterFile.name}: ${e.message}")
                 },
+                scatterFileName = scatterFile.name,
             )
         )
     }

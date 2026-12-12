@@ -35,6 +35,22 @@ sealed class BromResult {
     }
 }
 
+/**
+ * 2.0.27: how a partition write is issued. BY_NAME = Antumbra
+ * `write-flash <name> <file>` (the DA resolves the partition, the
+ * way SP Flash Tool writes from a scatter). BY_OFFSET = Antumbra
+ * `write-offset <addr> <len> <file>` at the scatter/GPT address.
+ * The user picks; the log states which one each write used.
+ */
+enum class WriteMethod {
+    BY_NAME, BY_OFFSET;
+
+    fun label(): String = when (this) {
+        BY_NAME -> "by name"
+        BY_OFFSET -> "by offset"
+    }
+}
+
 /** One GPT partition as reported by the device (antumbra pgpt). Sizes in bytes. */
 data class GptPartition(
     val name: String,

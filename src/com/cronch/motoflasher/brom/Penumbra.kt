@@ -40,6 +40,9 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 object Penumbra {
     const val VERSION = "2.0.0"
@@ -47,8 +50,12 @@ object Penumbra {
     // 2.0.21: rebuilt Antumbra (write-offset fix + 300 s write
     // timeout + RUST_LOG/debug-to-stdout logger). Old pin c0257dd7…
     // (6,213,928 B) backed up at penumbra-eval/antumbra-2.0.0-writeoffsetfix.
-    const val EXPECTED_SHA256 = "47914bd0b87417cacf85b5abbc7e5faaa9ecad0f9e28cff08906e2e7aa20b979"
-    const val EXPECTED_SIZE: Long = 7286848L
+    // 2.0.28: engine patched again (write-flash sends the partition
+    // name straight to the DA). 2.0.30: these pins caught up to that
+    // binary — 2.0.28/2.0.29 shipped the new engine with the OLD pins
+    // (47914bd0…, 7,286,848 B), so install failed on-device.
+    const val EXPECTED_SHA256 = "67927b8f9309239cbbb30055de4c391400dd41feaad980cff7cd825097c7401a"
+    const val EXPECTED_SIZE: Long = 7286888L
     /**
      * 2.0.21: full-detail logging (Settings "Verbose log", default ON).
      * ON: every Antumbra run gets `-v` + `RUST_LOG=debug`, so the log
@@ -65,7 +72,16 @@ object Penumbra {
     const val DA_HW_SUBCODE_EXPECTED: Int = 0x8A00
     const val MT6835_HW_CODE: Int = 0x1209
 
-    data class Result(val exitCode: Int, val output: String) {
+    data class Result(
+        val exitCode: Int,
+        val output: String,
+        // 2.0.26: per-run detail for the log + blankflash summary.
+        val durationMs: Long = 0L,
+        val lastMessage: String = "",
+        val timedOut: Boolean = false,
+        val deviceDead: Boolean = false,
+        val securityDenied: Boolean = false,
+    ) {
         val ok: Boolean get() = exitCode == 0
     }
 
@@ -94,12 +110,12 @@ object Penumbra {
                 bin.setExecutable(true, false)
                 fresh = true
             }
-            if (bin.length() != EXPECTED_SIZE) {
-                return "antumbra install failed: size ${bin.length()} (expected $EXPECTED_SIZE)"
-            }
             val sha = sha256(bin)
+            if (bin.length() != EXPECTED_SIZE) {
+                return "antumbra install failed: size ${bin.length()} (expected $EXPECTED_SIZE), SHA-256 $sha (expected $EXPECTED_SHA256)"
+            }
             if (sha != EXPECTED_SHA256) {
-                return "antumbra install failed: SHA-256 $sha (expected $EXPECTED_SHA256) — the bundled binary is NOT the pinned fixed build, refusing to run it"
+                return "antumbra install failed: SHA-256 $sha (expected $EXPECTED_SHA256), size ${bin.length()} (expected $EXPECTED_SIZE) — the bundled binary is NOT the pinned fixed build, refusing to run it"
             }
             if (fresh) {
                 // Stale persisted state from an older binary would lie
@@ -173,6 +189,28 @@ object Penumbra {
         return runSuWithWatchdog(cmd, onLine, 30_000L, 10_000L)
     }
 
+    // 2.0.26: a run is "dead session" when Antumbra's GetHwInfo
+    // keeps failing — the DA stopped answering (seen after a
+    // security deny wedges the phone side). Antumbra retries
+    // GetHwInfo 3 times per cycle, then starts a second cycle and
+    // only then gives up on a write with a timeout, burning ~25 s
+    // per doomed run. One full failed cycle (3 failures) is
+    // enough: stop the run there and say so plainly.
+    private const val GETHWINFO_FAIL_LIMIT = 3
+
+    // The last line that says something about the device or the DA
+    // (not chunk traffic). Used for the end-of-run log line.
+    private fun isDeviceMessage(line: String): Boolean {
+        if (line.isBlank()) return false
+        if (line.contains("[TX]") || line.contains("[RX]")) return false
+        return line.contains("Antumbra") ||
+            line.contains("Error") ||
+            line.contains("deny", ignoreCase = true) ||
+            line.contains("Unsupported command") ||
+            line.contains("Timeout") ||
+            line.contains("FAILED")
+    }
+
     private fun runSuWithWatchdog(
         cmd: String,
         onLine: (String) -> Unit,
@@ -182,7 +220,10 @@ object Penumbra {
         // Verbose: show the exact command before it runs, so the log
         // tells you what was attempted, not just what it printed.
         onLine("\$ $cmd")
+        val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+        onLine("start ${timeFmt.format(Date())}")
         val out = StringBuilder()
+        var lastMessage = ""
         return try {
             val proc = ProcessBuilder("su", "-c", cmd)
                 .redirectErrorStream(true)
@@ -190,6 +231,8 @@ object Penumbra {
             val started = System.currentTimeMillis()
             val lastOutput = java.util.concurrent.atomic.AtomicLong(started)
             val killed = java.util.concurrent.atomic.AtomicBoolean(false)
+            val deviceDead = java.util.concurrent.atomic.AtomicBoolean(false)
+            var getHwInfoFails = 0
             val watchdog = Thread {
                 while (true) {
                     try { Thread.sleep(1000) } catch (_: InterruptedException) { return@Thread }
@@ -211,6 +254,21 @@ object Penumbra {
                         lastOutput.set(System.currentTimeMillis())
                         out.append(line).append('\n')
                         onLine(line!!)
+                        if (isDeviceMessage(line!!)) lastMessage = line!!.trim()
+                        // Dead-session pattern: GetHwInfo failing
+                        // over and over means the DA is not
+                        // answering. Stop now instead of burning
+                        // the rest of Antumbra's retries and its
+                        // write timeout. This only fires during the
+                        // info phase, before any write starts.
+                        if (line!!.contains("GetHwInfo attempt") && line!!.contains("failed")) {
+                            getHwInfoFails++
+                            if (getHwInfoFails >= GETHWINFO_FAIL_LIMIT) {
+                                deviceDead.set(true)
+                                try { proc.destroyForcibly() } catch (_: Exception) {}
+                                break
+                            }
+                        }
                         if (killed.get()) break
                     }
                 }
@@ -221,19 +279,28 @@ object Penumbra {
             }
             val code = try { proc.waitFor() } catch (_: Exception) { -1 }
             val elapsed = System.currentTimeMillis() - started
-            if (killed.get()) {
+            val output = out.toString()
+            val securityDenied = output.contains("Security deny", ignoreCase = true)
+            val timedOut = killed.get() || output.contains("Error: Timeout")
+            onLine("end ${timeFmt.format(Date())} — took ${elapsed}ms, exit=$code")
+            if (lastMessage.isNotEmpty()) onLine("last device message: $lastMessage")
+            if (deviceDead.get()) {
+                val hint = "The device stopped answering (GetHwInfo failed $getHwInfoFails times). The phone side is wedged. Force reboot the target phone (hold power until it restarts), then reconnect and run again."
+                out.append(hint).append('\n')
+                onLine(hint)
+                Result(-1, out.toString(), elapsed, lastMessage, timedOut = false, deviceDead = true, securityDenied = securityDenied)
+            } else if (killed.get()) {
                 val hint = "Antumbra stopped: no output for ${inactivityTimeoutMs / 1000}s, or total over ${timeoutMs / 1000}s. The binary has no flash timeout of its own, so the app stops hung runs. The phone may have re-enumerated mid-run. Tap the button again."
                 out.append(hint).append('\n')
                 onLine(hint)
-                Result(-1, out.toString())
+                Result(-1, out.toString(), elapsed, lastMessage, timedOut = true, deviceDead = false, securityDenied = securityDenied)
             } else {
-                onLine("exit=$code (${elapsed}ms)")
-                Result(code, out.toString())
+                Result(code, output, elapsed, lastMessage, timedOut = timedOut, deviceDead = false, securityDenied = securityDenied)
             }
         } catch (e: Exception) {
             out.append("ERROR: ${e.message}\n")
             onLine("ERROR: ${e.message}")
-            Result(-1, out.toString())
+            Result(-1, out.toString(), 0L, lastMessage)
         }
     }
 

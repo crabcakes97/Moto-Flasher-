@@ -20,8 +20,10 @@
 //   write scatter entry          -> write-offset <scatter addr> <len> <file>
 //   write raw offset             -> write-offset <addr> <len> <file>
 //   erase partition              -> erase <name>
-//   blankflash, all selected     -> scatter <scatter file> (Flash Upgrade)
-//   blankflash, subset selected  -> write-offset per entry (1.1.18 style)
+//   blankflash, by offset        -> scatter <scatter file> (Flash Upgrade)
+//                                   when all selected, else write-offset
+//                                   per entry (1.1.18 style)
+//   blankflash, by name (2.0.27) -> write-flash per entry, no scatter run
 //   GPT (optional, blankflash)   -> GptBuilder bytes via write-offset
 //   reset                        -> reboot fastboot
 //
@@ -145,12 +147,29 @@ class PenumbraSession(
     fun gptPartitions(): List<GptPartition> = parts
     fun storageInfo(): Penumbra.StorageInfo? = storage
 
+    // 2.0.26: the most recent Antumbra run, kept so the blankflash
+    // summary can say why a write failed (security deny, timeout,
+    // device stopped answering) instead of just "failed".
+    private var lastRun: Penumbra.Result? = null
+
+    /**
+     * 2.0.27: true when the last Antumbra run hit the dead-session
+     * pattern (the phone side stopped answering). The UI uses this
+     * so a wedged phone gets the force-reboot message only, never
+     * the generic wrong-DA text on top of it.
+     */
+    fun lastRunDeviceDead(): Boolean = lastRun?.deviceDead == true
+
     private fun run(
         cmdArgs: List<String>,
         onLog: (String) -> Unit,
         timeoutMs: Long = 300_000L,
         inactivityTimeoutMs: Long = 120_000L,
-    ): Penumbra.Result = Penumbra.run(ctx, cmdArgs, daFile, authFile, onLog, timeoutMs, inactivityTimeoutMs)
+    ): Penumbra.Result {
+        val r = Penumbra.run(ctx, cmdArgs, daFile, authFile, onLog, timeoutMs, inactivityTimeoutMs)
+        lastRun = r
+        return r
+    }
 
     /**
      * 2.0.21: watchdog budget for a data transfer of [bytes] bytes.
@@ -203,6 +222,13 @@ class PenumbraSession(
         val r = run(listOf("storage-info"), onLog, 120_000L)
         if (!r.ok) {
             logHwSubcode(r.output, onLog)
+            // 2.0.27: a wedged phone (dead session) is not a wrong
+            // DA. The force-reboot line already printed in the run
+            // output above; this failure text must not also blame
+            // the DA or auth.
+            if (r.deviceDead) {
+                return BromResult.Fail("Connect failed — the device stopped answering. Force reboot the target phone (hold power until it restarts), then reconnect.")
+            }
             return failFrom(r.output, "Connect failed (exit ${r.exitCode}). Wrong DA or auth for this phone, no preloader or BROM device, or the binary did not run. See the lines above.")
         }
         val info = Penumbra.parseStorageInfo(r.output)
@@ -417,13 +443,20 @@ class PenumbraSession(
         return BromResult.Ok("${part.name} @ 0x${part.startByte.toString(16)}: ${file.length()} bytes written")
     }
 
-    /** Write one scatter plan entry at the scatter's address (1.1.18 SP Flash Tool style). */
-    fun writeScatterEntry(entry: ScatterPlanEntry, file: File, onLog: (String) -> Unit): BromResult {
+    /**
+     * Write one scatter plan entry. BY_OFFSET writes at the
+     * scatter's address (1.1.18 SP Flash Tool style). BY_NAME
+     * (2.0.27) writes with write-flash and lets the DA resolve the
+     * partition by name — on these DAs the raw-offset writes get
+     * security-denied, so the named path is the one to try. What
+     * Antumbra and the DA answer is logged as-is; no fallback, no
+     * retry. The preloader (BOOT1) goes through write-flash under
+     * both methods, as before.
+     */
+    fun writeScatterEntry(entry: ScatterPlanEntry, file: File, method: WriteMethod, onLog: (String) -> Unit): BromResult {
         if (file.length() == 0L) return BromResult.Fail("File ${file.name} is empty (0 bytes) — nothing to write to ${entry.partition}")
         if (!rootOk(onLog)) return BromResult.Fail("No root on the host phone — flashing needs root")
-        val addr = entry.addressFor(storage?.storageType)
         val cap = entry.sizeFor(storage?.storageType)
-        if (addr < 0L) return BromResult.Fail("No scatter address for ${entry.partition} — refusing to guess one")
         if (cap > 0L && file.length() > cap) {
             return BromResult.Fail("File ${file.length()} bytes is bigger than the ${entry.partition} partition ($cap bytes) — refusing")
         }
@@ -433,6 +466,12 @@ class PenumbraSession(
             onLog("Penumbra: ${entry.partition} is BOOT1 — routing through write-flash (DA routes the section), not write-offset")
             return writePartition(entry.partition, file, onLog)
         }
+        if (method == WriteMethod.BY_NAME) {
+            onLog("Penumbra: ${entry.partition} by name (write-flash, scatter entry) — the DA resolves the partition")
+            return writePartition(entry.partition, file, onLog)
+        }
+        val addr = entry.addressFor(storage?.storageType)
+        if (addr < 0L) return BromResult.Fail("No scatter address for ${entry.partition} — refusing to guess one")
         onLog("Penumbra write-offset 0x${addr.toString(16)} len=${file.length()} <- ${file.name} (scatter address, ${entry.partition}, section ${userSection()})…")
         val r = run(listOf("write-offset", "0x${addr.toString(16)}", file.length().toString(), file.absolutePath, "--section", userSection()), onLog, transferTimeoutMs(file.length()), transferInactivityMs)
         if (!r.ok) return failFrom(r.output, "write-offset ${entry.partition} FAILED (exit ${r.exitCode}) — STOP, no retry")
@@ -459,24 +498,60 @@ class PenumbraSession(
     }
 
     /**
-     * Blankflash run. All entries selected + scatter file present →
-     * `antumbra scatter` (Flash Upgrade; the DA decides what lands).
-     * Subset selected → per-entry scatter-address writes (1.1.18
-     * style). Optional GPT first (GptBuilder bytes via write-offset,
-     * verified by read-back + pgpt). Ends with `reboot fastboot`.
-     * Stops on the first failure — no auto-retry.
+     * Blankflash run. By offset: all entries selected + scatter
+     * file present → `antumbra scatter` (Flash Upgrade; the DA
+     * decides what lands), subset selected → per-entry
+     * scatter-address writes (1.1.18 style). By name (2.0.27):
+     * per-entry write-flash writes, no scatter run. Optional GPT
+     * first (GptBuilder bytes via write-offset, verified by
+     * read-back + pgpt). Ends with `reboot fastboot`. Stops on the
+     * first failure — no auto-retry.
      */
+    // 2.0.26: plain outcome word for one blankflash entry, from the
+    // last Antumbra run's flags. 2.0.27: the write method is part
+    // of the outcome, so the summary says how each partition was
+    // written (or tried).
+    private fun outcomeOf(failed: Boolean, method: WriteMethod): String {
+        val m = "(${method.label()})"
+        if (!failed) return "written $m"
+        val r = lastRun
+        return when {
+            r?.deviceDead == true -> "timed out, device stopped answering $m"
+            r?.securityDenied == true -> "security denied by the DA $m"
+            r?.timedOut == true -> "timed out $m"
+            else -> "failed $m"
+        }
+    }
+
     fun runBlankflash(
         plan: ScatterPlan,
         entries: List<ScatterPlanEntry>,
         writeGpt: Boolean,
         scatterFile: File?,
+        method: WriteMethod,
         onLog: (String) -> Unit,
     ): BromResult {
+        // 2.0.26: per-partition outcomes, logged as a summary at the
+        // end of the run (success or failure).
+        val outcomes = LinkedHashMap<String, String>()
+        fun logSummary() {
+            val lines = entries.joinToString("\n") { e ->
+                "  ${e.partition}: ${outcomes[e.partition] ?: "skipped (not attempted)"}"
+            }
+            onLog("Blankflash summary:\n$lines")
+        }
         if (!rootOk(onLog)) return BromResult.Fail("No root on the host phone — flashing needs root")
+        // 2.0.27: the write method the user picked, stated up front
+        // so the log (and the summary below) always says how each
+        // partition was written.
+        onLog("Penumbra blankflash: write method ${method.label()}")
         if (writeGpt) {
             val g = writeGptFromPlan(plan, onLog)
-            if (!g.isOk()) return g
+            if (!g.isOk()) {
+                for (e in entries) outcomes[e.partition] = "skipped (GPT write failed)"
+                logSummary()
+                return g
+            }
         }
         // 2.0.21: 0-byte files in the package (e.g. an empty
         // proinfo.bin) are skipped, never written as len=0. They also
@@ -485,10 +560,18 @@ class PenumbraSession(
         val emptyEntries = entries.filter { it.file.length() == 0L }
         for (e in emptyEntries) {
             onLog("skipped ${e.partition}: empty file in package (${e.fileName}, 0 bytes)")
+            outcomes[e.partition] = "skipped (empty file in package, 0 bytes)"
         }
         val writeEntries = entries.filter { it.file.length() > 0L }
         val allSelected = entries.size == plan.entries.size
-        if (allSelected && emptyEntries.isEmpty() && scatterFile != null && scatterFile.exists()) {
+        // 2.0.27: by name means per-entry write-flash writes, so
+        // the Flash Upgrade scatter run is skipped — the user
+        // picked named writes, and each one is logged on its own.
+        // By offset keeps the old behavior below (scatter run when
+        // everything is selected, per-entry write-offset otherwise).
+        if (method == WriteMethod.BY_NAME) {
+            onLog("Penumbra: by name — per-entry write-flash writes, no scatter run")
+        } else if (allSelected && emptyEntries.isEmpty() && scatterFile != null && scatterFile.exists()) {
             onLog("Penumbra scatter (Flash Upgrade, all ${entries.size} entries): ${scatterFile.name}…")
             val totalBytes = entries.sumOf { it.file.length() }
             val r = run(listOf("scatter", scatterFile.absolutePath), onLog, transferTimeoutMs(totalBytes), transferInactivityMs)
@@ -498,7 +581,10 @@ class PenumbraSession(
                 // (Full Antumbra output already streamed into the log.)
                 onLog("Penumbra scatter FAILED (exit ${r.exitCode}) — falling back to per-entry scatter-address writes (write-offset)")
             } else {
-                return finishBlankflash(onLog)
+                for (e in writeEntries) outcomes[e.partition] = "written (scatter run)"
+                val done = finishBlankflash(onLog)
+                logSummary()
+                return done
             }
         } else if (allSelected && emptyEntries.isNotEmpty()) {
             onLog("Penumbra: ${emptyEntries.size} empty file(s) in the package — per-entry writes instead of scatter, so the empty ones can be skipped")
@@ -506,11 +592,25 @@ class PenumbraSession(
             onLog("Penumbra: no scatter file staged — per-entry writes instead of scatter")
         }
         for (e in writeEntries) {
-            val r = writeScatterEntry(e, e.file, onLog)
-            if (!r.isOk()) return BromResult.Fail("Blankflash STOPPED at ${e.partition}: ${r.text()} — no retry")
+            lastRun = null // classify from this write's run only, never a stale one
+            val r = writeScatterEntry(e, e.file, method, onLog)
+            if (!r.isOk()) {
+                outcomes[e.partition] = outcomeOf(failed = true, method)
+                for (rest in writeEntries) {
+                    if (rest.partition !in outcomes) outcomes[rest.partition] = "skipped (run stopped at ${e.partition})"
+                }
+                logSummary()
+                val deadNote = if (lastRun?.deviceDead == true) {
+                    " The device stopped answering. Force reboot the target phone (hold power until it restarts), then reconnect and run again."
+                } else ""
+                return BromResult.Fail("Blankflash STOPPED at ${e.partition}: ${r.text()} — no retry.$deadNote")
+            }
+            outcomes[e.partition] = outcomeOf(failed = false, method)
             onLog("Blankflash OK: ${e.partition}: ${r.text()}")
         }
-        return finishBlankflash(onLog)
+        val done = finishBlankflash(onLog)
+        logSummary()
+        return done
     }
 
     private fun finishBlankflash(onLog: (String) -> Unit): BromResult {
