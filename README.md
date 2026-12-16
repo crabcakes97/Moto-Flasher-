@@ -6,7 +6,7 @@ Flash MediaTek Motorolas from your phone. No PC. No "just install these 47 drive
 
 Moto Flasher runs on a rooted Android phone and talks to a target Moto over a USB OTG cable. It does BROM flashing (via Penumbra/Antumbra), fastboot, ADB, and it has the Val Protocol LK patcher built in — the whole unlock flow, in-app, no Termux gymnastics required.
 
-**Current version: 2.0.25.** In development — some features are partial.
+**Current version: 2.0.30.** In development — some features are partial.
 
 ## What you need
 
